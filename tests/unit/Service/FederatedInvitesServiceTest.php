@@ -27,6 +27,7 @@ use OCP\IUser;
 use OCP\IUserManager;
 use OCP\IUserSession;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
@@ -105,6 +106,21 @@ class FederatedInvitesServiceTest extends TestCase {
 		$user->method('getEMailAddress')->willReturn($email);
 		$user->method('getDisplayName')->willReturn($name);
 		return $user;
+	}
+
+	#[DataProvider('provideServerUrls')]
+	public function testGetProviderFQDNKeepsANonDefaultPort(string $serverUrl, string $expected): void {
+		$this->urlGenerator->method('getAbsoluteURL')->with('/')->willReturn($serverUrl);
+
+		$this->assertSame($expected, $this->federatedInvitesService->getProviderFQDN());
+	}
+
+	public static function provideServerUrls(): array {
+		return [
+			'default port' => ['https://cloud.example/', 'cloud.example'],
+			'default port written out' => ['https://cloud.example:443/', 'cloud.example'],
+			'other port' => ['https://cloud.example:8443/', 'cloud.example:8443'],
+		];
 	}
 
 	public function testSetOcmInviteBoolSettingWritesAllowedKey(): void {
