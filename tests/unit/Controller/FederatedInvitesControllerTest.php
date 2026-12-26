@@ -580,12 +580,21 @@ class FederatedInvitesControllerTest extends TestCase {
 		$this->assertSame('Email address is required.', $response->getData()['message']);
 	}
 
+	public function testAcceptInviteRejectsSameHostAndPortIgnoringHostCase(): void {
+		$this->invitesService->method('getProviderFQDN')->willReturn('Local.Example:8443');
+		$this->discovery->expects($this->never())->method('discover');
+
+		$response = $this->controller->acceptInvite(self::TOKEN, 'https://local.example:8443');
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+	}
+
 	public function testAcceptInviteReturnsContactUrlOnSuccess(): void {
 		$client = $this->createMock(\OCP\Http\Client\IClient::class);
 		$provider = $this->createMock(IOCMProvider::class);
 		$remoteResponse = $this->createMock(IResponse::class);
 		$remoteBody = json_encode([
-			'userID' => 'bob',
+			'userID' => 'bob@https://issuer/Realm',
 			'email' => 'bob@example.org',
 			'name' => 'Bob',
 		]);
@@ -593,16 +602,17 @@ class FederatedInvitesControllerTest extends TestCase {
 		$remoteResponse->method('getBody')->willReturn($remoteBody);
 
 		$this->httpClient->method('newClient')->willReturn($client);
-		$this->discovery->method('discover')->with('https://remote.example')->willReturn($provider);
+		$this->discovery->method('discover')->with('https://local.example:8443')->willReturn($provider);
 		$provider->method('hasCapability')->with('invites')->willReturn(true);
 		$this->discovery->expects($this->once())
 			->method('requestRemoteOcmEndpoint')
 			->with(
 				null,
-				'https://remote.example',
+				'https://local.example:8443',
 				'/invite-accepted',
 				$this->callback(static function (array $payload): bool {
 					return $payload['token'] === self::TOKEN
+						&& $payload['recipientProvider'] === 'local.example'
 						&& $payload['userID'] === self::UID
 						&& $payload['email'] === 'alice@example.org'
 						&& $payload['name'] === 'Alice';
@@ -611,23 +621,23 @@ class FederatedInvitesControllerTest extends TestCase {
 				$client,
 			)
 			->willReturn($remoteResponse);
-		$this->addressHandler->method('removeProtocolFromUrl')->with('https://remote.example')->willReturn('remote.example');
+		$this->addressHandler->method('removeProtocolFromUrl')->with('https://local.example:8443')->willReturn('local.example:8443');
 		$this->invitesService->method('getProviderFQDN')->willReturn('local.example');
-		$this->invitesService->method('createNewContact')->with(
-			'bob@remote.example',
+		$this->invitesService->expects($this->once())->method('createNewContact')->with(
+			'bob@https://issuer/Realm@local.example:8443',
 			'bob@example.org',
 			'Bob',
 			null,
 		)->willReturn('contact-uid~contacts');
 		$this->expectAuditEvent('contacts.federated_invite.accepted', [
 			'userId' => self::UID,
-			'remoteCloudId' => 'bob@remote.example',
-			'remoteProvider' => 'https://remote.example',
+			'remoteCloudId' => 'bob@https://issuer/Realm@local.example:8443',
+			'remoteProvider' => 'https://local.example:8443',
 		]);
 		$this->urlGenerator->method('linkToRoute')->with('contacts.page.index')->willReturn('/apps/contacts/');
 		$this->urlGenerator->method('getAbsoluteURL')->willReturnCallback(static fn (string $path): string => 'https://local.example' . $path);
 
-		$response = $this->controller->acceptInvite(self::TOKEN, 'remote.example');
+		$response = $this->controller->acceptInvite(self::TOKEN, 'local.example:8443');
 
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
 		$this->assertSame(
@@ -816,17 +826,17 @@ class FederatedInvitesControllerTest extends TestCase {
 
 		$this->discovery->expects($this->once())
 			->method('discover')
-			->with('https://remote.example')
+			->with('https://remote.example:8443')
 			->willReturn($provider);
 		$this->wayfProvider->method('getInviteAcceptDialogPath')->willReturn('/index.php/apps/contacts/ocm/invite-accept-dialog');
 
-		$response = $this->controller->discover('remote.example');
+		$response = $this->controller->discover('remote.example:8443');
 
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
 		$body = $response->getData();
-		$this->assertSame('https://remote.example', $body['base']);
-		$this->assertSame('remote.example', $body['providerDomain']);
-		$this->assertSame('https://remote.example/index.php/apps/contacts/ocm/invite-accept-dialog', $body['inviteAcceptDialogAbsolute']);
+		$this->assertSame('https://remote.example:8443', $body['base']);
+		$this->assertSame('remote.example:8443', $body['providerDomain']);
+		$this->assertSame('https://remote.example:8443/index.php/apps/contacts/ocm/invite-accept-dialog', $body['inviteAcceptDialogAbsolute']);
 		$this->assertArrayNotHasKey('raw', $body);
 	}
 
@@ -862,11 +872,11 @@ class FederatedInvitesControllerTest extends TestCase {
 			->willReturn(['mesh' => []]);
 		$this->urlGenerator->expects($this->once())
 			->method('getBaseUrl')
-			->willReturn('https://receiver.example');
+			->willReturn('https://receiver.example:8443');
 		$this->initialState->expects($this->once())
 			->method('provideInitialState')
 			->with('wayf', $this->callback(static function (array $state): bool {
-				return $state['providerDomain'] === 'receiver.example'
+				return $state['providerDomain'] === 'receiver.example:8443'
 					&& $state['token'] === self::TOKEN
 					&& isset($state['federations']);
 			}));

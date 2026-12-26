@@ -299,10 +299,8 @@ class FederatedInvitesController extends Controller {
 			return new JSONResponse(['message' => $this->il10->t('The invite provider is invalid or not allowed.')], Http::STATUS_BAD_REQUEST);
 		}
 		$recipientProviderFqdn = $this->federatedInvitesService->getProviderFQDN();
-		// do not accept an invite from this instance
-		$senderProviderFqdn = parse_url($provider)['host'];
-		$this->logger->debug("acceptInvite() - $recipientProviderFqdn === $senderProviderFqdn");
-		if ($recipientProviderFqdn === $senderProviderFqdn) {
+		$senderProviderFqdn = FederatedInvitesService::providerAuthority($provider);
+		if (strcasecmp($recipientProviderFqdn, $senderProviderFqdn) === 0) {
 			return new JSONResponse(['message' => $this->il10->t('Unable to accept this invitation. You are trying to accept an outgoing invitation.')], Http::STATUS_BAD_REQUEST);
 		}
 		$email = $localUser->getEMailAddress();
@@ -666,12 +664,11 @@ class FederatedInvitesController extends Controller {
 				return new DataResponse(['error' => 'OCM discovery failed', 'base' => $base], Http::STATUS_NOT_FOUND);
 			}
 
-			$baseHost = parse_url($base, PHP_URL_HOST);
 			return new DataResponse([
 				'base' => $base,
 				'inviteAcceptDialog' => $dialog,
 				'inviteAcceptDialogAbsolute' => $absolute,
-				'providerDomain' => is_string($baseHost) ? $baseHost : '',
+				'providerDomain' => FederatedInvitesService::providerAuthority($base),
 			], Http::STATUS_OK);
 		} catch (Throwable $e) {
 			$this->logger->warning('OCM discovery failed', [
@@ -699,8 +696,7 @@ class FederatedInvitesController extends Controller {
 			$federations = $this->wayfProvider->getMeshProviders();
 			$providerDomain = trim((string)$this->request->getParam('providerDomain', ''));
 			if ($providerDomain === '') {
-				$baseHost = parse_url($this->urlGenerator->getBaseUrl(), PHP_URL_HOST);
-				$providerDomain = is_string($baseHost) ? $baseHost : '';
+				$providerDomain = FederatedInvitesService::providerAuthority($this->urlGenerator->getBaseUrl());
 			}
 			$this->initialState->provideInitialState('wayf', [
 				'federations' => $federations,

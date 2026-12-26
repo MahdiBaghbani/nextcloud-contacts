@@ -27,6 +27,7 @@ use OCP\IURLGenerator;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
+use Sabre\VObject\Reader;
 
 class SocialApiServiceTest extends TestCase {
 	private SocialApiService $service;
@@ -701,36 +702,26 @@ class SocialApiServiceTest extends TestCase {
 		$cloudId = 'mahdi@nextcloud2.docker';
 		$email = 'mahdi@example.org';
 		$name = 'Mahdi';
-		$persisted = ['UID' => 'new-uid'];
 
 		$workBook = $this->createMock(ICreateContactFromString::class);
 		$workBook->method('getUri')->willReturn('work');
 		$workBook->method('isShared')->willReturn(false);
 		$workBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
-		$workBook->method('getKey')->willReturn('work-key');
+		$workBook->expects($this->never())->method('createFromString');
 
 		$personalBook = $this->createMock(ICreateContactFromString::class);
 		$personalBook->method('getUri')->willReturn(CardDavBackend::PERSONAL_ADDRESSBOOK_URI);
-		$personalBook->method('getKey')->willReturn('personal-key');
+		$personalBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
+		$personalBook->expects($this->once())->method('createFromString');
 
-		$this->manager->expects($this->once())
-			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([]);
+		$this->manager->method('search')->willReturn([]);
 		$this->manager->expects($this->once())
 			->method('getUserAddressBooks')
 			->willReturn([$workBook, $personalBook]);
-		$this->manager->expects($this->once())
-			->method('createOrUpdate')
-			->with(
-				['FN' => $name, 'EMAIL' => $email, 'CLOUD' => $cloudId],
-				'personal-key',
-			)
-			->willReturn($persisted);
 
 		$result = $this->service->createContact($cloudId, $email, $name, 'mahdi');
 		$this->assertNotNull($result);
-		$this->assertSame('new-uid', $result['UID']);
+		$this->assertNotEmpty($result['UID']);
 		$this->assertSame(CardDavBackend::PERSONAL_ADDRESSBOOK_URI, $result['ADDRESSBOOK_URI']);
 	}
 
@@ -738,15 +729,14 @@ class SocialApiServiceTest extends TestCase {
 		$cloudId = 'mahdi@nextcloud2.docker';
 		$email = 'mahdi@example.org';
 		$name = 'Mahdi';
-		$persisted = ['UID' => 'new-uid'];
 
-		$sharedBook = $this->createMock(IAddressBook::class);
+		$sharedBook = $this->createMock(ICreateContactFromString::class);
 		$sharedBook->method('getUri')->willReturn('shared');
 		$sharedBook->method('isShared')->willReturn(true);
 		$sharedBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
 
-		$readOnlyBook = $this->createMock(IAddressBook::class);
-		$readOnlyBook->method('getUri')->willReturn('readonly');
+		$readOnlyBook = $this->createMock(ICreateContactFromString::class);
+		$readOnlyBook->method('getUri')->willReturn(CardDavBackend::PERSONAL_ADDRESSBOOK_URI);
 		$readOnlyBook->method('isShared')->willReturn(false);
 		$readOnlyBook->method('getPermissions')->willReturn(0);
 
@@ -754,22 +744,12 @@ class SocialApiServiceTest extends TestCase {
 		$writableBook->method('getUri')->willReturn('team');
 		$writableBook->method('isShared')->willReturn(false);
 		$writableBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
-		$writableBook->method('getKey')->willReturn('team-key');
+		$writableBook->expects($this->once())->method('createFromString');
 
-		$this->manager->expects($this->once())
-			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([]);
+		$this->manager->method('search')->willReturn([]);
 		$this->manager->expects($this->once())
 			->method('getUserAddressBooks')
 			->willReturn([$sharedBook, $readOnlyBook, $writableBook]);
-		$this->manager->expects($this->once())
-			->method('createOrUpdate')
-			->with(
-				['FN' => $name, 'EMAIL' => $email, 'CLOUD' => $cloudId],
-				'team-key',
-			)
-			->willReturn($persisted);
 
 		$result = $this->service->createContact($cloudId, $email, $name, 'mahdi');
 		$this->assertNotNull($result);
@@ -789,15 +769,10 @@ class SocialApiServiceTest extends TestCase {
 		$readOnlyBook->method('isShared')->willReturn(false);
 		$readOnlyBook->method('getPermissions')->willReturn(0);
 
-		$this->manager->expects($this->once())
-			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([]);
+		$this->manager->method('search')->willReturn([]);
 		$this->manager->expects($this->once())
 			->method('getUserAddressBooks')
 			->willReturn([$sharedBook, $readOnlyBook]);
-		$this->manager->expects($this->never())
-			->method('createOrUpdate');
 		$this->logger->expects($this->once())
 			->method('error')
 			->with($this->stringContains('No suitable address book found'), $this->anything());
@@ -806,48 +781,83 @@ class SocialApiServiceTest extends TestCase {
 		$this->assertNull($result);
 	}
 
-	public function testCreateFederatedContactReturnsNullWhenContactExists(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
-		$existingContact = ['URI' => 'existing-contact-uri', 'CLOUD' => $cloudId];
+	public static function existingCloudIds(): array {
+		return [
+			'literal' => ['Renée+_%@[2001:db8::1]:8443'],
+			'issuer' => ['A@https://issuer.example/realms/X@cloud.example'],
+			'multibyte index boundary' => [str_repeat('D', 253) . 'é@cloud.example'],
+		];
+	}
 
+	/**
+	 * @dataProvider existingCloudIds
+	 */
+	public function testCreateFederatedContactRejectsExactDuplicate(string $cloudId): void {
 		$this->manager
 			->expects($this->once())
 			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([$existingContact]);
+			->with(mb_strcut($cloudId, 0, 254), ['CLOUD'], [
+				'strict_search' => true,
+				'escape_like_param' => false,
+				'enumeration' => false,
+				'fullmatch' => false,
+			])
+			->willReturn([['CLOUD' => $cloudId]]);
 
 		$this->manager
 			->expects($this->never())
 			->method('getUserAddressBooks');
-		$this->manager
-			->expects($this->never())
-			->method('createOrUpdate');
+		$this->expectException(ContactAlreadyExistsException::class);
+
+		$this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
+	}
+
+	public static function existingProviders(): array {
+		return [
+			'mixed case' => ['Cloud.Example'],
+			'outer scheme' => ['https://Cloud.Example'],
+		];
+	}
+
+	/**
+	 * @dataProvider existingProviders
+	 */
+	public function testDuplicateInAnotherBookWithMixedCaseHost(string $provider): void {
+		$this->manager->expects($this->exactly(2))->method('search')
+			->willReturnCallback(static function (string $pattern, array $properties, array $options) use ($provider): array {
+				self::assertSame(['CLOUD'], $properties);
+				if ($options['strict_search'] ?? false) {
+					return [];
+				}
+				self::assertFalse($options['escape_like_param']);
+				self::assertSame('A\\_B@https://issuer/Realm@%', $pattern);
+				return [
+					['addressbook-key' => 'personal', 'CLOUD' => ['a_B@https://issuer/Realm@cloud.example']],
+					['addressbook-key' => 'work', 'CLOUD' => [
+						['value' => 'other@cloud.example'],
+						['value' => 'A_B@https://issuer/Realm@' . $provider, 'type' => 'HOME'],
+					]],
+				];
+			});
 
 		$this->expectException(ContactAlreadyExistsException::class);
 
-		$result = $this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
-		$this->assertNull($result);
+		$this->service->createContact('A_B@https://issuer/Realm@cloud.example', 'a@example.org', 'A', 'mahdi');
 	}
 
-	public function testCreateFederatedContactReturnsNullWhenNoContactsAddressBook(): void {
+	public function testCreateFederatedContactSkipsSystemAddressBook(): void {
 		$cloudId = 'mahdi@nextcloud2.docker';
 
-		$otherBook = $this->createMock(IAddressBook::class);
-		$otherBook->method('getUri')->willReturn('shared-with-me');
-		$otherBook->method('isShared')->willReturn(true);
+		$systemBook = $this->createMock(ICreateContactFromString::class);
+		$systemBook->method('isSystemAddressBook')->willReturn(true);
+		$systemBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
+		$systemBook->expects($this->never())->method('createFromString');
 
-		$this->manager
-			->expects($this->once())
-			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([]);
+		$this->manager->method('search')->willReturn([]);
 		$this->manager
 			->expects($this->once())
 			->method('getUserAddressBooks')
-			->willReturn([$otherBook]);
-		$this->manager
-			->expects($this->never())
-			->method('createOrUpdate');
+			->willReturn([$systemBook]);
 
 		$this->logger
 			->expects($this->once())
@@ -858,42 +868,84 @@ class SocialApiServiceTest extends TestCase {
 		$this->assertNull($result);
 	}
 
-	public function testCreateFederatedContactPersistsToContactsAddressBook(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
-		$email = 'mahdi@example.org';
-		$name = 'Mahdi';
-		$bookKey = 'addressbookid-42';
-		$persisted = ['ADDRESSBOOK_URI' => 'contacts', 'FN' => $name, 'EMAIL' => $email, 'CLOUD' => $cloudId];
+	public static function distinctCloudIds(): array {
+		$prefix = str_repeat('D', 254);
+		return [
+			'prefix, case and port' => ['Bob@cloud.example', ['ABob@cloud.example', 'bob@cloud.example', 'Bob@cloud.example:8443']],
+			'literal wildcard characters' => ['A_%+é@cloud.example', ['Axx+é@cloud.example']],
+			'opaque issuer' => ['A@https://issuer/Realm@cloud.example', [
+				'A@issuer/Realm@cloud.example',
+				'A@https://issuer/realm@cloud.example',
+				'A@https://Issuer/Realm@cloud.example',
+			]],
+			'same index prefix' => [$prefix . 'A@cloud.example', [$prefix . 'B@cloud.example']],
+		];
+	}
 
+	/**
+	 * @dataProvider distinctCloudIds
+	 */
+	public function testCreateFederatedContactPersistsOnlyTheInvitedPair(string $cloudId, array $otherIds): void {
 		$contactsBook = $this->createMock(ICreateContactFromString::class);
 		$contactsBook->method('getUri')->willReturn('contacts');
-		$contactsBook->method('isShared')->willReturn(false);
 		$contactsBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
-		$contactsBook->method('getKey')->willReturn($bookKey);
+		$card = null;
+		$contactsBook->expects($this->once())->method('createFromString')
+			->willReturnCallback(static function (string $uri, string $data) use (&$card): void {
+				$card = Reader::read($data);
+				self::assertSame((string)$card->UID . '.vcf', $uri);
+			});
 
-		$otherBook = $this->createMock(IAddressBook::class);
-		$otherBook->method('getUri')->willReturn('work');
+		$this->manager->method('search')->willReturn([
+			['isLocalSystemBook' => true, 'CLOUD' => [$cloudId]],
+			['CLOUD' => $otherIds],
+		]);
+		$this->manager->method('getUserAddressBooks')->willReturn([$contactsBook]);
 
-		$this->manager
-			->expects($this->once())
-			->method('search')
-			->with($cloudId, ['CLOUD'])
-			->willReturn([]);
-		$this->manager
-			->expects($this->once())
-			->method('getUserAddressBooks')
-			->willReturn([$otherBook, $contactsBook]);
-		$this->manager
-			->expects($this->once())
-			->method('createOrUpdate')
-			->with(
-				['FN' => $name, 'EMAIL' => $email, 'CLOUD' => $cloudId],
-				$bookKey,
-			)
-			->willReturn($persisted);
+		$result = $this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
 
-		$result = $this->service->createContact($cloudId, $email, $name, 'mahdi');
-		$this->assertSame($persisted, $result);
+		$this->assertNotNull($card);
+		$this->assertNotNull($result);
+		$this->assertSame((string)$card->UID, $result['UID']);
+		$this->assertSame([$cloudId], $result['CLOUD']);
+		$this->assertSame(['mahdi@example.org'], $result['EMAIL']);
+		$this->assertSame('Mahdi', (string)$card->FN);
+		$this->assertSame('mahdi@example.org', (string)$card->EMAIL);
+		$this->assertCount(1, $card->select('CLOUD'));
+		$this->assertSame($cloudId, (string)$card->CLOUD);
+		$this->assertSame('1', (string)$card->CLOUD['X-OCM']);
+		$this->assertFalse(isset($card->EMAIL['X-OCM']));
+	}
+
+	public function testRepeatedInviteCanRecreateDeletedContact(): void {
+		$cloudId = 'Bob@cloud.example';
+		$book = $this->createMock(ICreateContactFromString::class);
+		$book->method('getUri')->willReturn('contacts');
+		$book->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
+		$contacts = [];
+		$book->expects($this->exactly(2))->method('createFromString')
+			->willReturnCallback(static function (string $uri, string $data) use (&$contacts): void {
+				$card = Reader::read($data);
+				$contacts[] = ['URI' => $uri, 'CLOUD' => [(string)$card->CLOUD]];
+			});
+		$this->manager->method('getUserAddressBooks')->willReturn([$book]);
+		$this->manager->method('search')->willReturnCallback(static function () use (&$contacts): array {
+			return $contacts;
+		});
+		$create = fn () => $this->service->createContact($cloudId, 'bob@example.org', 'Bob', 'mahdi');
+
+		$first = $create();
+		$this->assertNotNull($first);
+		try {
+			$create();
+			$this->fail('A repeated invite should find the existing card');
+		} catch (ContactAlreadyExistsException) {
+			$contacts = [];
+		}
+
+		$second = $create();
+		$this->assertNotNull($second);
+		$this->assertNotSame($first['UID'], $second['UID']);
 	}
 
 }
