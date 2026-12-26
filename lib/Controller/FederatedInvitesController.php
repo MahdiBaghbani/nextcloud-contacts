@@ -302,7 +302,7 @@ class FederatedInvitesController extends Controller {
 		// do not accept an invite from this instance
 		$senderProviderFqdn = parse_url($provider)['host'];
 		$this->logger->debug("acceptInvite() - $recipientProviderFqdn === $senderProviderFqdn");
-		if ($recipientProviderFqdn === $senderProviderFqdn) {
+		if (parse_url('https://' . $recipientProviderFqdn, PHP_URL_HOST) === $senderProviderFqdn) {
 			return new JSONResponse(['message' => $this->il10->t('Unable to accept this invitation. You are trying to accept an outgoing invitation.')], Http::STATUS_BAD_REQUEST);
 		}
 		$email = $localUser->getEMailAddress();
@@ -699,8 +699,7 @@ class FederatedInvitesController extends Controller {
 			$federations = $this->wayfProvider->getMeshProviders();
 			$providerDomain = trim((string)$this->request->getParam('providerDomain', ''));
 			if ($providerDomain === '') {
-				$baseHost = parse_url($this->urlGenerator->getBaseUrl(), PHP_URL_HOST);
-				$providerDomain = is_string($baseHost) ? $baseHost : '';
+				$providerDomain = $this->federatedInvitesService->getProviderFQDN();
 			}
 			$this->initialState->provideInitialState('wayf', [
 				'federations' => $federations,

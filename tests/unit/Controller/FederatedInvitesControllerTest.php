@@ -712,6 +712,15 @@ class FederatedInvitesControllerTest extends TestCase {
 		$this->assertSame(self::UID . '@local.example', $sender, 'Nextcloud 35 needs the sender to verify the signature');
 	}
 
+	public function testAcceptInviteRejectsOwnInviteOnANonDefaultPort(): void {
+		$this->invitesService->method('getProviderFQDN')->willReturn('local.example:8443');
+		$this->discovery->expects($this->never())->method('discover');
+
+		$response = $this->controller->acceptInvite(self::TOKEN, 'local.example:8443');
+
+		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+	}
+
 	public function testAcceptInviteRejectsAuthenticatedUserWithoutEmail(): void {
 		$user = $this->createMock(IUser::class);
 		$user->method('getUID')->willReturn(self::UID);
@@ -860,13 +869,11 @@ class FederatedInvitesControllerTest extends TestCase {
 		$this->wayfProvider->expects($this->once())
 			->method('getMeshProviders')
 			->willReturn(['mesh' => []]);
-		$this->urlGenerator->expects($this->once())
-			->method('getBaseUrl')
-			->willReturn('https://receiver.example');
+		$this->invitesService->method('getProviderFQDN')->willReturn('receiver.example:8443');
 		$this->initialState->expects($this->once())
 			->method('provideInitialState')
 			->with('wayf', $this->callback(static function (array $state): bool {
-				return $state['providerDomain'] === 'receiver.example'
+				return $state['providerDomain'] === 'receiver.example:8443'
 					&& $state['token'] === self::TOKEN
 					&& isset($state['federations']);
 			}));

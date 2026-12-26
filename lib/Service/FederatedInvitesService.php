@@ -99,8 +99,8 @@ class FederatedInvitesService {
 	}
 
 	/**
-	 * Returns the provider's server FQDN.
-	 * @return string the FQDN
+	 * Returns the provider's server FQDN, with the port when it is not the default one.
+	 * @return string the FQDN, or FQDN:port
 	 */
 	public function getProviderFQDN(): string {
 		$serverUrl = $this->urlGenerator->getAbsoluteURL('/');
@@ -108,7 +108,8 @@ class FederatedInvitesService {
 		if (!is_array($parts) || !isset($parts['host']) || $parts['host'] === '') {
 			return '';
 		}
-		return $parts['host'];
+		$port = $parts['port'] ?? 443;
+		return $parts['host'] . ($port === 443 ? '' : ':' . $port);
 	}
 
 	/**
