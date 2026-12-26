@@ -27,9 +27,13 @@ use OCP\ICreateContactFromString;
 use OCP\IURLGenerator;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
+use Sabre\VObject\Component\VCard;
+use Sabre\VObject\UUIDUtil;
 use function in_array;
 
 class SocialApiService {
+
+	private const CARDDAV_INDEX_BYTES = 254;
 
 	protected const ALLOWED_CONTENT_TYPES = [
 		'image/png',
@@ -258,24 +262,16 @@ class SocialApiService {
 	}
 
 	/**
-	 * Creates a contact and adds it to the address book of the local user with the specified userId,
-	 * unless a contact with the specified cloudId already exists for that local user.
+	 * Creates a contact from an accepted OCM invitation.
 	 *
-	 * @param string $cloudId the cloud id of the contact
-	 * @param string $email the email of the contact
-	 * @param string $name the name of the contact
-	 * @param string $userId the uid of the local user
+	 * @return array{UID: string, URI: string, ADDRESSBOOK_URI: string, FN: string, EMAIL: list<string>, CLOUD: list<string>}|null
 	 * @throws ContactAlreadyExistsException
 	 */
 	public function createContact(string $cloudId, string $email, string $name, string $userId): ?array {
 		try {
-			// Set up the contacts provider for the user with the specified uid
-			$cm = $this->serverContainer->get(ContactsManager::class);
-			$cm->setupContactsProvider($this->manager, $userId, $this->urlGen);
+			$this->registerAddressBooks($userId, $this->manager);
 
-			// if contact already exists we throw ContactAlreadyExistsException
-			$searchResult = $this->manager->search($cloudId, ['CLOUD']);
-			if (count($searchResult) > 0) {
+			if ($this->hasCloudId($cloudId)) {
 				$this->logger->info('Contact with cloud id ' . $cloudId . ' already exists.', ['app' => Application::APP_ID]);
 				throw new ContactAlreadyExistsException('Contact with cloud id ' . $cloudId . ' already exists.');
 			}
@@ -286,51 +282,96 @@ class SocialApiService {
 				return null;
 			}
 
-			$newContact = $this->manager->createOrUpdate(
-				[
-					'FN' => $name,
-					'EMAIL' => $email,
-					'CLOUD' => $cloudId,
-				],
-				$addressBook->getKey()
-			);
-			$newContact['ADDRESSBOOK_URI'] = $addressBook->getUri();
-			return $newContact;
+			// createOrUpdate only preserves TYPE, so the OCM parameter needs a serialized vCard.
+			$uid = UUIDUtil::getUUID();
+			$uri = $uid . '.vcf';
+			$card = new VCard(['UID' => $uid, 'FN' => $name, 'EMAIL' => $email]);
+			$card->add('CLOUD', $cloudId, ['X-OCM' => '1']);
+			$addressBook->createFromString($uri, $card->serialize());
+			return [
+				'UID' => $uid,
+				'URI' => $uri,
+				'ADDRESSBOOK_URI' => $addressBook->getUri(),
+				'FN' => $name,
+				'EMAIL' => [$email],
+				'CLOUD' => [$cloudId],
+			];
 		} catch (ContactAlreadyExistsException $e) {
 			throw $e;
 		} catch (Exception $e) {
-			$this->logger->error('An exception occurred creating a new contact: ' . $e->getTraceAsString(), ['app' => Application::APP_ID]);
+			$this->logger->error('An exception occurred creating a new contact', ['app' => Application::APP_ID, 'exception' => $e]);
 		}
 		return null;
 	}
 
+	private function hasCloudId(string $cloudId): bool {
+		$prefix = mb_strcut($cloudId, 0, self::CARDDAV_INDEX_BYTES);
+		$options = ['escape_like_param' => false, 'enumeration' => false, 'fullmatch' => false];
+		$contacts = $this->manager->search($prefix, ['CLOUD'], ['strict_search' => true] + $options);
+		$identity = $this->cloudIdForComparison($cloudId);
+		if ($this->containsCloudId($contacts, $identity)) {
+			return true;
+		}
+
+		// Case-sensitive indexes can miss a differently cased host or an outer scheme.
+		$separator = strrpos($cloudId, '@');
+		if ($separator === false || $separator + 1 >= strlen($prefix)) {
+			return false;
+		}
+		$pattern = addcslashes(substr($cloudId, 0, $separator + 1), '\\_%') . '%';
+		return $this->containsCloudId($this->manager->search($pattern, ['CLOUD'], $options), $identity);
+	}
+
+	/** @param list<array{isLocalSystemBook?: bool, CLOUD?: mixed}> $contacts */
+	private function containsCloudId(array $contacts, string $identity): bool {
+		foreach ($contacts as $contact) {
+			if (!empty($contact['isLocalSystemBook'])) {
+				continue;
+			}
+			$values = $contact['CLOUD'] ?? [];
+			if (!is_array($values) || array_key_exists('value', $values)) {
+				$values = [$values];
+			}
+			foreach ($values as $entry) {
+				$value = is_array($entry) ? ($entry['value'] ?? null) : $entry;
+				if (is_string($value) && $this->cloudIdForComparison($value) === $identity) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private function cloudIdForComparison(string $cloudId): string {
+		$separator = strrpos($cloudId, '@');
+		if ($separator === false) {
+			return $cloudId;
+		}
+		$provider = substr($cloudId, $separator + 1);
+		if (!preg_match('~^(?:https?://)?([^/?#\s]+)$~iD', $provider, $matches)) {
+			return $cloudId;
+		}
+		return substr($cloudId, 0, $separator + 1) . strtolower($matches[1]);
+	}
+
 	/**
-	 * Pick a destination book using the same order as ImportController:
-	 * personal address book first, then first writable non-shared.
+	 * @param IAddressBook[] $addressBooks
 	 */
 	private function pickAddressBookForContactCreation(array $addressBooks): ?ICreateContactFromString {
-		$creatableAddressBooks = array_filter(
-			$addressBooks,
-			static fn (IAddressBook $addressBook): bool => $addressBook instanceof ICreateContactFromString,
-		);
-
-		foreach ($creatableAddressBooks as $addressBook) {
+		$fallback = null;
+		foreach ($addressBooks as $addressBook) {
+			if (!$addressBook instanceof ICreateContactFromString
+				|| $addressBook->isSystemAddressBook()
+				|| $addressBook->isShared()
+				|| ($addressBook->getPermissions() & Constants::PERMISSION_CREATE) === 0) {
+				continue;
+			}
 			if ($addressBook->getUri() === CardDavBackend::PERSONAL_ADDRESSBOOK_URI) {
 				return $addressBook;
 			}
+			$fallback ??= $addressBook;
 		}
-
-		foreach ($creatableAddressBooks as $addressBook) {
-			if ($addressBook->isShared()) {
-				continue;
-			}
-			if (($addressBook->getPermissions() & Constants::PERMISSION_CREATE) === 0) {
-				continue;
-			}
-			return $addressBook;
-		}
-
-		return null;
+		return $fallback;
 	}
 
 	/**

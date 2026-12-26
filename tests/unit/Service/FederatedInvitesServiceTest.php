@@ -316,6 +316,12 @@ class FederatedInvitesServiceTest extends TestCase {
 		$this->assertSame('Invalid or non existing token', $response->getData()['message']);
 	}
 
+	public function testProviderIncludesExplicitPort(): void {
+		$this->urlGenerator->method('getAbsoluteURL')->with('/')->willReturn('https://[2001:db8::1]:8443/nextcloud/');
+
+		$this->assertSame('[2001:db8::1]:8443', $this->federatedInvitesService->getProviderFQDN());
+	}
+
 	public function testInviteAcceptedMarksInviteAcceptedAndCreatesSenderSideContact(): void {
 		$invitation = $this->buildInvitation();
 		$invitation->setId(7);
@@ -336,7 +342,7 @@ class FederatedInvitesServiceTest extends TestCase {
 				return $updated->isAccepted() === true
 					&& $updated->getAcceptedAt() === 1_800_000_000
 					&& $updated->getRecipientProvider() === 'https://nextcloud2.docker'
-					&& $updated->getRecipientUserId() === 'michiel'
+					&& $updated->getRecipientUserId() === 'michiel@https://issuer/Realm'
 					&& $updated->getRecipientName() === 'Michiel'
 					&& $updated->getRecipientEmail() === 'michiel@example.test';
 			}))
@@ -347,7 +353,7 @@ class FederatedInvitesServiceTest extends TestCase {
 			->willReturn('nextcloud2.docker');
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('michiel@nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
+			->with('michiel@https://issuer/Realm@nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
 			->willReturn([
 				'UID' => 'created-uid',
 				'ADDRESSBOOK_URI' => 'work',
@@ -355,14 +361,14 @@ class FederatedInvitesServiceTest extends TestCase {
 		$this->expectAuditEvent('contacts.federated_invite.remote_accepted', [
 			'inviteId' => 7,
 			'userId' => 'sender',
-			'remoteUserId' => 'michiel',
+			'remoteUserId' => 'michiel@https://issuer/Realm',
 			'remoteProvider' => 'https://nextcloud2.docker',
 		]);
 
 		$response = $this->federatedInvitesService->inviteAccepted(
 			'https://nextcloud2.docker',
 			'token-123',
-			'michiel',
+			'michiel@https://issuer/Realm',
 			'michiel@example.test',
 			'Michiel',
 		);
