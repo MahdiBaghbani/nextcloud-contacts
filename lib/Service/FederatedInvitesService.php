@@ -128,18 +128,22 @@ class FederatedInvitesService {
 	 * @param string name
 	 * @param ?string userId id of the user for which to create the new contact.
 	 * If null, this is the current logged-in user.
+	 * @param string $provider the remote provider as received, with optional scheme and path
 	 *
 	 * @return string the ref of the new contact in the form
 	 *                'contactURI~addressBookUri'
 	 * @throws ContactAlreadyExistsException
 	 */
-	public function createNewContact(string $cloudId, string $email, string $name, ?string $userId): ?string {
+	public function createNewContact(string $cloudId, string $email, string $name, ?string $userId, string $provider): ?string {
 		$localUserId = $userId ? $userId : $this->userSession->getUser()->getUID();
+		// A provider path may contain "@", so this cannot be derived from the joined cloud id.
+		$authorityOnly = preg_match('~^(?:https?://)?[^/?#@\s]+/?$~iD', $provider) === 1;
 		$newContact = $this->socialApiService->createContact(
 			$cloudId,
 			$email,
 			$name,
 			$localUserId,
+			$authorityOnly,
 		);
 		if (!isset($newContact)) {
 			$this->logger->error('Error creating contact for user {userId} with cloud id {cloudId}.', [
@@ -221,7 +225,8 @@ class FederatedInvitesService {
 				$cloudId,
 				$email,
 				$name,
-				$localUser->getUID()
+				$localUser->getUID(),
+				$recipientProvider,
 			);
 			if ($contactRef === null) {
 				$this->logger->error('Could not create sender-side contact after invite acceptance.', [

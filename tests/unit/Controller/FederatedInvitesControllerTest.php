@@ -628,6 +628,7 @@ class FederatedInvitesControllerTest extends TestCase {
 			'bob@example.org',
 			'Bob',
 			null,
+			'https://local.example:8443',
 		)->willReturn('contact-uid~contacts');
 		$this->expectAuditEvent('contacts.federated_invite.accepted', [
 			'userId' => self::UID,

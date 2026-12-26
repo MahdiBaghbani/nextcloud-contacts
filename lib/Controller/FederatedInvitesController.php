@@ -371,7 +371,8 @@ class FederatedInvitesController extends Controller {
 					$cloudId,
 					$data['email'],
 					$data['name'],
-					null
+					null,
+					$provider,
 				);
 				if (!isset($contactRef)) {
 					$this->logger->error('Remote invite acceptance succeeded but local contact creation failed', [

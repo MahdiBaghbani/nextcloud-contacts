@@ -786,6 +786,7 @@ class SocialApiServiceTest extends TestCase {
 			'literal' => ['Renée+_%@[2001:db8::1]:8443'],
 			'issuer' => ['A@https://issuer.example/realms/X@cloud.example'],
 			'multibyte index boundary' => [str_repeat('D', 253) . 'é@cloud.example'],
+			'provider subfolder' => ['alice@source.example/team@other.example'],
 		];
 	}
 
@@ -915,6 +916,28 @@ class SocialApiServiceTest extends TestCase {
 		$this->assertSame($cloudId, (string)$card->CLOUD);
 		$this->assertSame('1', (string)$card->CLOUD['X-OCM']);
 		$this->assertFalse(isset($card->EMAIL['X-OCM']));
+	}
+
+	public function testCreateContactWithProviderPathIsNotMarked(): void {
+		$cloudId = 'alice@source.example/team@other.example';
+		$book = $this->createMock(ICreateContactFromString::class);
+		$book->method('getUri')->willReturn('contacts');
+		$book->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
+		$card = null;
+		$book->expects($this->once())->method('createFromString')
+			->willReturnCallback(static function (string $uri, string $data) use (&$card): void {
+				$card = Reader::read($data);
+			});
+		$this->manager->method('search')->willReturn([]);
+		$this->manager->method('getUserAddressBooks')->willReturn([$book]);
+
+		$result = $this->service->createContact($cloudId, 'alice@example.org', 'Alice', 'mahdi', false);
+
+		$this->assertNotNull($card);
+		$this->assertNotNull($result);
+		$this->assertSame([$cloudId], $result['CLOUD']);
+		$this->assertSame($cloudId, (string)$card->CLOUD);
+		$this->assertFalse(isset($card->CLOUD['X-OCM']));
 	}
 
 	public function testRepeatedInviteCanRecreateDeletedContact(): void {

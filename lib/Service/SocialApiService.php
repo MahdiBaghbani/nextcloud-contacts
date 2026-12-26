@@ -264,10 +264,11 @@ class SocialApiService {
 	/**
 	 * Creates a contact from an accepted OCM invitation.
 	 *
+	 * @param bool $authorityOnly whether the provider part of the cloud id has no path; only then is it marked with X-OCM
 	 * @return array{UID: string, URI: string, ADDRESSBOOK_URI: string, FN: string, EMAIL: list<string>, CLOUD: list<string>}|null
 	 * @throws ContactAlreadyExistsException
 	 */
-	public function createContact(string $cloudId, string $email, string $name, string $userId): ?array {
+	public function createContact(string $cloudId, string $email, string $name, string $userId, bool $authorityOnly = true): ?array {
 		try {
 			$this->registerAddressBooks($userId, $this->manager);
 
@@ -286,7 +287,7 @@ class SocialApiService {
 			$uid = UUIDUtil::getUUID();
 			$uri = $uid . '.vcf';
 			$card = new VCard(['UID' => $uid, 'FN' => $name, 'EMAIL' => $email]);
-			$card->add('CLOUD', $cloudId, ['X-OCM' => '1']);
+			$card->add('CLOUD', $cloudId, $authorityOnly ? ['X-OCM' => '1'] : []);
 			$addressBook->createFromString($uri, $card->serialize());
 			return [
 				'UID' => $uid,

@@ -152,6 +152,7 @@ class FederatedInvitesServiceTest extends TestCase {
 			'remote@example.org',
 			'Remote User',
 			'sender',
+			'https://example.org',
 		);
 
 		$this->assertSame('new-contact-uid~work', $result);
@@ -170,6 +171,7 @@ class FederatedInvitesServiceTest extends TestCase {
 			'remote@example.org',
 			'Remote User',
 			'sender',
+			'https://example.org',
 		);
 
 		$this->assertSame(
@@ -363,6 +365,38 @@ class FederatedInvitesServiceTest extends TestCase {
 			'email' => 'sender@example.org',
 			'name' => 'Sender User',
 		], $response->getData());
+	}
+
+	public static function recipientProviders(): array {
+		return [
+			'host' => ['source.example', 'source.example', true],
+			'scheme, port and root slash' => ['https://source.example:8443/', 'source.example:8443/', true],
+			'IPv6 with port' => ['https://[2001:db8::1]:8443', '[2001:db8::1]:8443', true],
+			'subfolder' => ['https://source.example/folder', 'source.example/folder', false],
+			'subfolder with at sign' => ['https://source.example/team@other.example', 'source.example/team@other.example', false],
+			'subfolder without scheme' => ['source.example/team@other.example', 'source.example/team@other.example', false],
+		];
+	}
+
+	/**
+	 * @dataProvider recipientProviders
+	 */
+	public function testInviteAcceptedMarksOnlyAuthorityProviders(string $provider, string $address, bool $authorityOnly): void {
+		$invitation = $this->buildInvitation();
+		$invitation->setId(7);
+		$this->federatedInviteMapper->method('findByToken')->willReturn($invitation);
+		$this->federatedInviteMapper->method('update')->willReturnArgument(0);
+		$this->timeFactory->method('getTime')->willReturn(1_800_000_000);
+		$this->userManager->method('get')->willReturn($this->buildUser());
+		$this->addressHandler->method('removeProtocolFromUrl')->with($provider)->willReturn($address);
+		$this->socialApiService->expects(self::once())
+			->method('createContact')
+			->with('alice@' . $address, 'alice@example.test', 'Alice', 'sender', $authorityOnly)
+			->willReturn(['UID' => 'created-uid', 'ADDRESSBOOK_URI' => 'work']);
+
+		$response = $this->federatedInvitesService->inviteAccepted($provider, 'token-123', 'alice', 'alice@example.test', 'Alice');
+
+		$this->assertSame(Http::STATUS_OK, $response->getStatus());
 	}
 
 	public function testInviteAcceptedReturnsInternalServerErrorWhenSenderContactCreationFails(): void {
