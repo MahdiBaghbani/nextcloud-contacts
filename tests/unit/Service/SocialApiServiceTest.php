@@ -820,12 +820,17 @@ class SocialApiServiceTest extends TestCase {
 	}
 
 	/**
-	 * @testWith ["Cloud.Example"]
-	 *           ["https://Cloud.Example"]
+	 * @testWith ["https://Cloud.Example:443/team@other.example", "cloud.example/team@other.example", ""]
+	 *           ["http://Cloud.Example:80/Team", "http://cloud.example/Team", ""]
+	 *           ["Cloud.Example", "https://cloud.example:443", "1"]
+	 *           ["[2001:DB8::A]", "https://[2001:db8::a]:443", "1"]
+	 *           ["[2001:DB8::A]", "[2001:db8::a]:443", "1"]
+	 *           ["[2001:DB8::A]:443", "[2001:db8::a]", "1"]
 	 */
-	public function testDuplicateInAnotherBookWithMixedCaseHost(string $provider): void {
+	public function testDuplicateInAnotherBookWithMixedCaseHost(string $stored, string $provider, string $marker): void {
+		$this->manager->expects($this->never())->method('getUserAddressBooks');
 		$this->manager->expects($this->exactly(2))->method('search')
-			->willReturnCallback(static function (string $pattern, array $properties, array $options) use ($provider): array {
+			->willReturnCallback(static function (string $pattern, array $properties, array $options) use ($stored, $marker): array {
 				self::assertSame(['CLOUD'], $properties);
 				if ($options['strict_search'] ?? false) {
 					return [];
@@ -836,7 +841,7 @@ class SocialApiServiceTest extends TestCase {
 					['addressbook-key' => 'personal', 'CLOUD' => ['a_B@cloud.example/team@other.example']],
 					['addressbook-key' => 'work', 'CLOUD' => [
 						['value' => 'other@cloud.example'],
-						['value' => 'A_B@' . $provider . '/team@other.example', 'type' => 'HOME'],
+						['value' => 'A_B@' . $stored, 'type' => 'HOME', 'X-OCM' => $marker],
 					]],
 				];
 			});
@@ -844,7 +849,7 @@ class SocialApiServiceTest extends TestCase {
 		$this->ocmReader = true;
 		$this->expectException(ContactAlreadyExistsException::class);
 
-		$this->service->createContact('A_B', 'cloud.example/team@other.example', 'a@example.org', 'A', 'mahdi');
+		$this->service->createContact('A_B', $provider, 'a@example.org', 'A', 'mahdi');
 	}
 
 	public function testCreateFederatedContactSkipsSystemAddressBook(): void {
@@ -1062,15 +1067,17 @@ class SocialApiServiceTest extends TestCase {
 	}
 
 	/**
-	 * @testWith ["bob@http://cloud.example", ""]
-	 *           ["bob@https://cloud.example", "1"]
+	 * @testWith ["bob@http://cloud.example", "", "cloud.example"]
+	 *           ["bob@https://cloud.example", "1", "cloud.example"]
+	 *           ["bob@http://cloud.example:443", "", "http://cloud.example"]
+	 *           ["bob@cloud.example:443/Team", "", "cloud.example/team"]
 	 */
-	public function testHttpAndInvalidMarkedAddressDoNotMatchHttps(string $address, string $marker): void {
+	public function testDistinctProvidersDoNotMatch(string $address, string $marker, string $provider): void {
 		$this->ocmReader = $this->ocmWrites = true;
 		$contacts = [['CLOUD' => [['value' => $address, 'X-OCM' => $marker]]]];
 		$this->storeContactsIn($contacts);
 
-		$this->assertNotNull($this->service->createContact('bob', 'cloud.example', 'bob@example.org', 'Bob', 'mahdi'));
+		$this->assertNotNull($this->service->createContact('bob', $provider, 'bob@example.org', 'Bob', 'mahdi'));
 	}
 
 }

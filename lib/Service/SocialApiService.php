@@ -269,12 +269,15 @@ class SocialApiService {
 
 	public static function contactProvider(string $provider): ?string {
 		if (!mb_check_encoding($provider, 'UTF-8') || preg_match('/[\x00-\x1f\x7f]/', $provider)
-			|| !preg_match('~^(?:(https?)://)?([^/?#@\s]+)(/[^?#\s]*)?$~iD', $provider, $parts)
-			|| !self::isValidAuthority($parts[2])) {
+			|| !preg_match('~^(?:(https?)://)?([^/?#@\s]+)(/[^?#\s]*)?$~iD', $provider, $parts)) {
 			return null;
 		}
-		$scheme = strtolower($parts[1]) === 'http' ? 'http://' : '';
-		return $scheme . strtolower($parts[2]) . rtrim($parts[3] ?? '', '/');
+		$http = strtolower($parts[1]) === 'http';
+		$authority = self::normalizeAuthority($parts[2], $http ? 80 : 443);
+		if ($authority === null) {
+			return null;
+		}
+		return ($http ? 'http://' : '') . $authority . rtrim($parts[3] ?? '', '/');
 	}
 
 	/**
@@ -408,8 +411,8 @@ class SocialApiService {
 		if ($separator === false || $separator === 0 || !$this->isValidAddress($cloudId)) {
 			return null;
 		}
-		$authority = substr($cloudId, $separator + 1);
-		return self::isValidAuthority($authority) ? [substr($cloudId, 0, $separator), strtolower($authority)] : null;
+		$authority = self::normalizeAuthority(substr($cloudId, $separator + 1));
+		return $authority === null ? null : [substr($cloudId, 0, $separator), $authority];
 	}
 
 	/** @return array{string, string}|null */
@@ -427,17 +430,19 @@ class SocialApiService {
 		return mb_check_encoding($cloudId, 'UTF-8') && mb_strlen($cloudId) <= 255 && !preg_match('/[\x00-\x1f\x7f]/', $cloudId);
 	}
 
-	private static function isValidAuthority(string $authority): bool {
+	private static function normalizeAuthority(string $authority, int $defaultPort = 443): ?string {
 		if (!preg_match('/^(?:\[([0-9a-f:.]+)\]|([^:]+))(?::([0-9]{1,5}))?$/iD', $authority, $parts)) {
-			return false;
+			return null;
 		}
-		$port = (int)($parts[3] ?? 443);
-		if ($port < 1 || $port > 65535) {
-			return false;
-		}
-		return $parts[1] !== ''
+		$port = (int)($parts[3] ?? $defaultPort);
+		$valid = $parts[1] !== ''
 			? filter_var($parts[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
 			: filter_var($parts[2], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+		if (!$valid || $port < 1 || $port > 65535) {
+			return null;
+		}
+		$host = $parts[1] !== '' ? '[' . $parts[1] . ']' : $parts[2];
+		return strtolower($host) . ($port === $defaultPort ? '' : ':' . $port);
 	}
 
 	/**
