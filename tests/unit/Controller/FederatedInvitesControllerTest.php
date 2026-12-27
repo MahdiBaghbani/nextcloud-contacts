@@ -42,6 +42,7 @@ use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\Mail\IMailer;
 use OCP\OCM\IOCMDiscoveryService;
 use OCP\OCM\IOCMProvider;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 
@@ -712,13 +713,22 @@ class FederatedInvitesControllerTest extends TestCase {
 		$this->assertSame(self::UID . '@local.example', $sender, 'Nextcloud 35 needs the sender to verify the signature');
 	}
 
-	public function testAcceptInviteRejectsOwnInviteOnANonDefaultPort(): void {
-		$this->invitesService->method('getProviderFQDN')->willReturn('local.example:8443');
-		$this->discovery->expects($this->never())->method('discover');
+	#[DataProvider('provideInviteServers')]
+	public function testAcceptInviteRejectsOnlyItsOwnHostAndPort(string $ownServer, string $provider, bool $isOwn): void {
+		$this->invitesService->method('getProviderFQDN')->willReturn($ownServer);
+		$this->discovery->expects($isOwn ? $this->never() : $this->once())->method('discover');
 
-		$response = $this->controller->acceptInvite(self::TOKEN, 'local.example:8443');
+		$response = $this->controller->acceptInvite(self::TOKEN, $provider);
 
 		$this->assertSame(Http::STATUS_BAD_REQUEST, $response->getStatus());
+	}
+
+	public static function provideInviteServers(): array {
+		return [
+			'same port, other host case' => ['Local.Example:8443', 'https://local.example:8443', true],
+			'default port written out' => ['local.example', 'local.example:443', true],
+			'other port' => ['local.example', 'local.example:8443', false],
+		];
 	}
 
 	public function testAcceptInviteRejectsAuthenticatedUserWithoutEmail(): void {
@@ -825,18 +835,40 @@ class FederatedInvitesControllerTest extends TestCase {
 
 		$this->discovery->expects($this->once())
 			->method('discover')
-			->with('https://remote.example')
+			->with('https://remote.example:8443')
 			->willReturn($provider);
 		$this->wayfProvider->method('getInviteAcceptDialogPath')->willReturn('/index.php/apps/contacts/ocm/invite-accept-dialog');
 
-		$response = $this->controller->discover('remote.example');
+		$response = $this->controller->discover('remote.example:8443');
 
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
 		$body = $response->getData();
-		$this->assertSame('https://remote.example', $body['base']);
-		$this->assertSame('remote.example', $body['providerDomain']);
-		$this->assertSame('https://remote.example/index.php/apps/contacts/ocm/invite-accept-dialog', $body['inviteAcceptDialogAbsolute']);
+		$this->assertSame('https://remote.example:8443', $body['base']);
+		$this->assertSame('remote.example:8443', $body['providerDomain']);
+		$this->assertSame('https://remote.example:8443/index.php/apps/contacts/ocm/invite-accept-dialog', $body['inviteAcceptDialogAbsolute']);
 		$this->assertArrayNotHasKey('raw', $body);
+	}
+
+	public function testDiscoverAcceptsDialogWhenDefaultPortIsWrittenOut(): void {
+		$provider = $this->createMock(\OCP\OCM\ICapabilityAwareOCMProvider::class);
+		$provider->method('getInviteAcceptDialog')->willReturn('https://remote.example/accept');
+		$this->discovery->method('discover')->willReturn($provider);
+
+		$body = $this->controller->discover('remote.example:443')->getData();
+
+		$this->assertSame('https://remote.example/accept', $body['inviteAcceptDialogAbsolute']);
+		$this->assertSame('remote.example', $body['providerDomain']);
+	}
+
+	public function testDiscoverIgnoresHttpDialogForHttpsPort(): void {
+		$provider = $this->createMock(\OCP\OCM\ICapabilityAwareOCMProvider::class);
+		$provider->method('getInviteAcceptDialog')->willReturn('http://remote.example/accept');
+		$this->discovery->method('discover')->willReturn($provider);
+		$this->wayfProvider->method('getInviteAcceptDialogPath')->willReturn('/fallback');
+
+		$body = $this->controller->discover('https://remote.example:443')->getData();
+
+		$this->assertSame('https://remote.example:443/fallback', $body['inviteAcceptDialogAbsolute']);
 	}
 
 	public function testWayfUsesIncomingProviderDomainWhenPresent(): void {

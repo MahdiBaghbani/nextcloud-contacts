@@ -11,6 +11,7 @@ namespace OCA\Contacts;
 
 use Exception;
 use OCA\Contacts\AppInfo\Application;
+use OCA\Contacts\Service\FederatedInvitesService;
 use OCP\AppFramework\Http;
 use OCP\Http\Client\IClientService;
 use OCP\IAppConfig;
@@ -55,8 +56,7 @@ class WayfProvider {
 		$federationsCache = $this->meshProvidersCache->getFederations();
 		$urls = preg_split('/\s+/', trim($this->appConfig->getValueString(Application::APP_ID, ConfigLexicon::MESH_PROVIDERS_SERVICE)));
 		$federations = [];
-		$ourServerUrlParts = parse_url($this->urlGenerator->getAbsoluteUrl('/'));
-		$ourFqdn = is_array($ourServerUrlParts) && isset($ourServerUrlParts['host']) ? $ourServerUrlParts['host'] : '';
+		$ourFqdn = strtolower(FederatedInvitesService::providerAuthority($this->urlGenerator->getAbsoluteUrl('/')));
 		$found = [];
 		foreach ($urls as $url) {
 			if ($url === '') {
@@ -79,8 +79,8 @@ class WayfProvider {
 					if ($providerUrl === '') {
 						continue;
 					}
-					$fqdn = parse_url($providerUrl, PHP_URL_HOST);
-					if (!is_string($fqdn) || $fqdn === '') {
+					$fqdn = strtolower(FederatedInvitesService::providerAuthority($providerUrl));
+					if ($fqdn === '') {
 						continue;
 					}
 					if (($ourFqdn !== '' && $ourFqdn === $fqdn) || in_array($fqdn, $found, true)) {

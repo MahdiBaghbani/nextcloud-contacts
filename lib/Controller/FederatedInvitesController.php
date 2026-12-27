@@ -300,9 +300,9 @@ class FederatedInvitesController extends Controller {
 		}
 		$recipientProviderFqdn = $this->federatedInvitesService->getProviderFQDN();
 		// do not accept an invite from this instance
-		$senderProviderFqdn = parse_url($provider)['host'];
+		$senderProviderFqdn = FederatedInvitesService::providerAuthority($provider);
 		$this->logger->debug("acceptInvite() - $recipientProviderFqdn === $senderProviderFqdn");
-		if (parse_url('https://' . $recipientProviderFqdn, PHP_URL_HOST) === $senderProviderFqdn) {
+		if (strcasecmp($recipientProviderFqdn, $senderProviderFqdn) === 0) {
 			return new JSONResponse(['message' => $this->il10->t('Unable to accept this invitation. You are trying to accept an outgoing invitation.')], Http::STATUS_BAD_REQUEST);
 		}
 		$email = $localUser->getEMailAddress();
@@ -666,12 +666,11 @@ class FederatedInvitesController extends Controller {
 				return new DataResponse(['error' => 'OCM discovery failed', 'base' => $base], Http::STATUS_NOT_FOUND);
 			}
 
-			$baseHost = parse_url($base, PHP_URL_HOST);
 			return new DataResponse([
 				'base' => $base,
 				'inviteAcceptDialog' => $dialog,
 				'inviteAcceptDialogAbsolute' => $absolute,
-				'providerDomain' => is_string($baseHost) ? $baseHost : '',
+				'providerDomain' => FederatedInvitesService::providerAuthority($base),
 			], Http::STATUS_OK);
 		} catch (Throwable $e) {
 			$this->logger->warning('OCM discovery failed', [
@@ -928,12 +927,12 @@ class FederatedInvitesController extends Controller {
 				return null;
 			}
 			$dialogParts = parse_url($dialogUrl);
-			if (!is_array($dialogParts) || !isset($dialogParts['host'])) {
+			if (!is_array($dialogParts) || !isset($dialogParts['scheme'], $dialogParts['host'])) {
 				return null;
 			}
 
-			$basePort = $baseParts['port'] ?? null;
-			$dialogPort = $dialogParts['port'] ?? null;
+			$basePort = $baseParts['port'] ?? ($baseParts['scheme'] === 'http' ? 80 : 443);
+			$dialogPort = $dialogParts['port'] ?? ($dialogParts['scheme'] === 'http' ? 80 : 443);
 			if (strtolower($dialogParts['host']) !== strtolower($baseParts['host']) || $basePort !== $dialogPort) {
 				return null;
 			}
