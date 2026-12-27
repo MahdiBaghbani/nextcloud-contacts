@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace OCA\Contacts\Service;
 
 use Exception;
+use InvalidArgumentException;
 use OCA\Contacts\AppInfo\Application;
 use OCA\Contacts\Exception\ContactAlreadyExistsException;
 use OCA\Contacts\Service\Social\CompositeSocialProvider;
@@ -20,8 +21,10 @@ use OCP\AppFramework\Http\JSONResponse;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Constants;
 use OCP\Contacts\IManager;
+use OCP\Federation\ICloudIdManager;
 use OCP\Http\Client\IClientService;
 use OCP\IAddressBook;
+use OCP\IAppConfig;
 use OCP\IConfig;
 use OCP\ICreateContactFromString;
 use OCP\IURLGenerator;
@@ -34,6 +37,7 @@ use function in_array;
 class SocialApiService {
 
 	private const CARDDAV_INDEX_BYTES = 254;
+	private const CLOUD_OCM = 'X-OCM';
 
 	protected const ALLOWED_CONTENT_TYPES = [
 		'image/png',
@@ -52,6 +56,8 @@ class SocialApiService {
 		private ITimeFactory $timeFactory,
 		private ImageResizer $imageResizer,
 		private LoggerInterface $logger,
+		private IAppConfig $appConfig,
+		private ICloudIdManager $cloudIdManager,
 	) {
 		$this->appName = Application::APP_ID;
 	}
@@ -261,20 +267,45 @@ class SocialApiService {
 		return new JSONResponse([], Http::STATUS_OK);
 	}
 
+	public static function contactProvider(string $provider): ?string {
+		if (!mb_check_encoding($provider, 'UTF-8') || preg_match('/[\x00-\x1f\x7f]/', $provider)
+			|| !preg_match('~^(?:(https?)://)?([^/?#@\s]+)(/[^?#\s]*)?$~iD', $provider, $parts)
+			|| !self::isValidAuthority($parts[2])) {
+			return null;
+		}
+		$scheme = strtolower($parts[1]) === 'http' ? 'http://' : '';
+		return $scheme . strtolower($parts[2]) . rtrim($parts[3] ?? '', '/');
+	}
+
 	/**
 	 * Creates a contact from an accepted OCM invitation.
 	 *
-	 * @param bool $authorityOnly whether the provider part of the cloud id has no path; only then is it marked with X-OCM
 	 * @return array{UID: string, URI: string, ADDRESSBOOK_URI: string, FN: string, EMAIL: list<string>, CLOUD: list<string>}|null
 	 * @throws ContactAlreadyExistsException
 	 */
-	public function createContact(string $cloudId, string $email, string $name, string $userId, bool $authorityOnly = true): ?array {
+	public function createContact(string $remoteUser, string $provider, string $email, string $name, string $userId): ?array {
+		$provider = self::contactProvider($provider);
+		if ($remoteUser === '' || $provider === null) {
+			return null;
+		}
+		$cloudId = $remoteUser . '@' . $provider;
+		if (!$this->isValidAddress($cloudId)) {
+			return null;
+		}
+
 		try {
 			$this->registerAddressBooks($userId, $this->manager);
 
-			if ($this->hasCloudId($cloudId)) {
+			$target = [$remoteUser, $provider];
+			if ($this->hasCloudId($cloudId, $target)) {
 				$this->logger->info('Contact with cloud id ' . $cloudId . ' already exists.', ['app' => Application::APP_ID]);
 				throw new ContactAlreadyExistsException('Contact with cloud id ' . $cloudId . ' already exists.');
+			}
+
+			$marked = !str_contains($provider, '/') && $this->canWriteOcmAddresses();
+			if (!$marked && $target !== $this->legacyTarget($cloudId)) {
+				$this->logger->error('Contact with cloud id {cloudId} needs OCM address support from the server.', ['app' => Application::APP_ID, 'cloudId' => $cloudId]);
+				return null;
 			}
 
 			$addressBook = $this->pickAddressBookForContactCreation($this->manager->getUserAddressBooks());
@@ -287,7 +318,7 @@ class SocialApiService {
 			$uid = UUIDUtil::getUUID();
 			$uri = $uid . '.vcf';
 			$card = new VCard(['UID' => $uid, 'FN' => $name, 'EMAIL' => $email]);
-			$card->add('CLOUD', $cloudId, $authorityOnly ? ['X-OCM' => '1'] : []);
+			$card->add('CLOUD', $cloudId, $marked ? [self::CLOUD_OCM => '1'] : []);
 			$addressBook->createFromString($uri, $card->serialize());
 			return [
 				'UID' => $uid,
@@ -305,26 +336,42 @@ class SocialApiService {
 		return null;
 	}
 
-	private function hasCloudId(string $cloudId): bool {
+	protected function canReadOcmAddresses(): bool {
+		$capability = IManager::class . '::CLOUD_OCM';
+		return defined($capability) && constant($capability) === self::CLOUD_OCM;
+	}
+
+	private function canWriteOcmAddresses(): bool {
+		return $this->canReadOcmAddresses() && $this->appConfig->getValueBool('core', 'ocm_identity_writes');
+	}
+
+	/** @param array{string, string} $target */
+	private function hasCloudId(string $cloudId, array $target): bool {
 		$prefix = mb_strcut($cloudId, 0, self::CARDDAV_INDEX_BYTES);
 		$options = ['escape_like_param' => false, 'enumeration' => false, 'fullmatch' => false];
+		if ($this->canReadOcmAddresses()) {
+			$options['types'] = true;
+		}
 		$contacts = $this->manager->search($prefix, ['CLOUD'], ['strict_search' => true] + $options);
-		$identity = $this->cloudIdForComparison($cloudId);
-		if ($this->containsCloudId($contacts, $identity)) {
+		if ($this->containsTarget($contacts, $target)) {
 			return true;
 		}
 
 		// Case-sensitive indexes can miss a differently cased host or an outer scheme.
-		$separator = strrpos($cloudId, '@');
-		if ($separator === false || $separator + 1 >= strlen($prefix)) {
+		$userPrefix = $target[0] . '@';
+		if (strlen($userPrefix) >= strlen($prefix)) {
 			return false;
 		}
-		$pattern = addcslashes(substr($cloudId, 0, $separator + 1), '\\_%') . '%';
-		return $this->containsCloudId($this->manager->search($pattern, ['CLOUD'], $options), $identity);
+		$pattern = addcslashes($userPrefix, '\\_%') . '%';
+		return $this->containsTarget($this->manager->search($pattern, ['CLOUD'], $options), $target);
 	}
 
-	/** @param list<array{isLocalSystemBook?: bool, CLOUD?: mixed}> $contacts */
-	private function containsCloudId(array $contacts, string $identity): bool {
+	/**
+	 * @param list<array{isLocalSystemBook?: bool, CLOUD?: mixed}> $contacts
+	 * @param array{string, string} $target
+	 */
+	private function containsTarget(array $contacts, array $target): bool {
+		$canReadOcmAddresses = $this->canReadOcmAddresses();
 		foreach ($contacts as $contact) {
 			if (!empty($contact['isLocalSystemBook'])) {
 				continue;
@@ -335,24 +382,62 @@ class SocialApiService {
 			}
 			foreach ($values as $entry) {
 				$value = is_array($entry) ? ($entry['value'] ?? null) : $entry;
-				if (is_string($value) && $this->cloudIdForComparison($value) === $identity) {
-					return true;
+				if (!is_string($value)) {
+					continue;
 				}
+				$marked = is_array($entry) && ($entry[self::CLOUD_OCM] ?? null) === '1';
+				$stored = $marked ? $this->ocmTarget($value) : $this->legacyTarget($value);
+				if ($stored !== $target) {
+					continue;
+				}
+				if (!$canReadOcmAddresses) {
+					$ocm = $this->ocmTarget($value);
+					if ($ocm !== null && $ocm !== $target) {
+						throw new InvalidArgumentException('Cannot determine the OCM marker for an ambiguous contact.');
+					}
+				}
+				return true;
 			}
 		}
 		return false;
 	}
 
-	private function cloudIdForComparison(string $cloudId): string {
+	/** @return array{string, string}|null */
+	private function ocmTarget(string $cloudId): ?array {
 		$separator = strrpos($cloudId, '@');
-		if ($separator === false) {
-			return $cloudId;
+		if ($separator === false || $separator === 0 || !$this->isValidAddress($cloudId)) {
+			return null;
 		}
-		$provider = substr($cloudId, $separator + 1);
-		if (!preg_match('~^(?:https?://)?([^/?#\s]+)$~iD', $provider, $matches)) {
-			return $cloudId;
+		$authority = substr($cloudId, $separator + 1);
+		return self::isValidAuthority($authority) ? [substr($cloudId, 0, $separator), strtolower($authority)] : null;
+	}
+
+	/** @return array{string, string}|null */
+	private function legacyTarget(string $cloudId): ?array {
+		try {
+			$resolved = $this->cloudIdManager->resolveCloudId($cloudId);
+		} catch (InvalidArgumentException) {
+			return null;
 		}
-		return substr($cloudId, 0, $separator + 1) . strtolower($matches[1]);
+		$provider = self::contactProvider($resolved->getRemote());
+		return $provider === null ? null : [$resolved->getUser(), $provider];
+	}
+
+	private function isValidAddress(string $cloudId): bool {
+		return mb_check_encoding($cloudId, 'UTF-8') && mb_strlen($cloudId) <= 255 && !preg_match('/[\x00-\x1f\x7f]/', $cloudId);
+	}
+
+	private static function isValidAuthority(string $authority): bool {
+		if (!preg_match('/^(?:\[([0-9a-f:.]+)\]|([^:]+))(?::([0-9]{1,5}))?$/iD', $authority, $parts)) {
+			return false;
+		}
+		$port = (int)($parts[3] ?? 443);
+		if ($port < 1 || $port > 65535) {
+			return false;
+		}
+		return $parts[1] !== ''
+			? filter_var($parts[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+			: filter_var($parts[2], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
 	}
 
 	/**

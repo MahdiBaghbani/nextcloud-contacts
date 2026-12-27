@@ -17,13 +17,16 @@ use OCP\AppFramework\Http;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Constants;
 use OCP\Contacts\IManager;
+use OCP\Federation\ICloudIdManager;
 use OCP\Http\Client\IClient;
 use OCP\Http\Client\IClientService;
 use OCP\Http\Client\IResponse;
 use OCP\IAddressBook;
+use OCP\IAppConfig;
 use OCP\IConfig;
 use OCP\ICreateContactFromString;
 use OCP\IURLGenerator;
+use OCP\Server;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -50,6 +53,8 @@ class SocialApiServiceTest extends TestCase {
 	private $logger;
 	/** @var ContainerInterface&MockObject */
 	private $container;
+	private bool $ocmReader = false;
+	private bool $ocmWrites = false;
 
 	public function allSocialProfileProviders(): array {
 		$body = 'the body';
@@ -125,17 +130,26 @@ class SocialApiServiceTest extends TestCase {
 		$this->container
 			->method('get')
 			->willReturn($this->createMock(ContactsManager::class));
-		$this->service = new SocialApiService(
-			$this->socialProvider,
-			$this->container,
-			$this->manager,
-			$this->config,
-			$this->clientService,
-			$this->urlGen,
-			$this->timeFactory,
-			$this->imageResizer,
-			$this->logger,
-		);
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->method('getValueBool')->with('core', 'ocm_identity_writes')
+			->willReturnCallback(fn (): bool => $this->ocmWrites);
+		$this->service = $this->getMockBuilder(SocialApiService::class)
+			->setConstructorArgs([
+				$this->socialProvider,
+				$this->container,
+				$this->manager,
+				$this->config,
+				$this->clientService,
+				$this->urlGen,
+				$this->timeFactory,
+				$this->imageResizer,
+				$this->logger,
+				$appConfig,
+				Server::get(ICloudIdManager::class),
+			])
+			->onlyMethods(['canReadOcmAddresses'])
+			->getMock();
+		$this->service->method('canReadOcmAddresses')->willReturnCallback(fn (): bool => $this->ocmReader);
 	}
 
 	public function testDeactivatedSocial() {
@@ -699,7 +713,6 @@ class SocialApiServiceTest extends TestCase {
 	}
 
 	public function testCreateContactPrefersPersonalAddressBook(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
 		$email = 'mahdi@example.org';
 		$name = 'Mahdi';
 
@@ -719,14 +732,13 @@ class SocialApiServiceTest extends TestCase {
 			->method('getUserAddressBooks')
 			->willReturn([$workBook, $personalBook]);
 
-		$result = $this->service->createContact($cloudId, $email, $name, 'mahdi');
+		$result = $this->service->createContact('mahdi', 'nextcloud2.docker', $email, $name, 'mahdi');
 		$this->assertNotNull($result);
 		$this->assertNotEmpty($result['UID']);
 		$this->assertSame(CardDavBackend::PERSONAL_ADDRESSBOOK_URI, $result['ADDRESSBOOK_URI']);
 	}
 
 	public function testCreateContactFallsBackToWritableOwnedAddressBook(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
 		$email = 'mahdi@example.org';
 		$name = 'Mahdi';
 
@@ -751,14 +763,12 @@ class SocialApiServiceTest extends TestCase {
 			->method('getUserAddressBooks')
 			->willReturn([$sharedBook, $readOnlyBook, $writableBook]);
 
-		$result = $this->service->createContact($cloudId, $email, $name, 'mahdi');
+		$result = $this->service->createContact('mahdi', 'nextcloud2.docker', $email, $name, 'mahdi');
 		$this->assertNotNull($result);
 		$this->assertSame('team', $result['ADDRESSBOOK_URI']);
 	}
 
 	public function testCreateContactReturnsNullWhenNoSuitableAddressBook(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
-
 		$sharedBook = $this->createMock(IAddressBook::class);
 		$sharedBook->method('getUri')->willReturn('shared');
 		$sharedBook->method('isShared')->willReturn(true);
@@ -777,51 +787,41 @@ class SocialApiServiceTest extends TestCase {
 			->method('error')
 			->with($this->stringContains('No suitable address book found'), $this->anything());
 
-		$result = $this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
+		$result = $this->service->createContact('mahdi', 'nextcloud2.docker', 'mahdi@example.org', 'Mahdi', 'mahdi');
 		$this->assertNull($result);
 	}
 
 	public static function existingCloudIds(): array {
 		return [
-			'literal' => ['Renée+_%@[2001:db8::1]:8443'],
-			'issuer' => ['A@https://issuer.example/realms/X@cloud.example'],
-			'multibyte index boundary' => [str_repeat('D', 253) . 'é@cloud.example'],
-			'provider subfolder' => ['alice@source.example/team@other.example'],
+			'literal' => ['Renée+_%', '[2001:db8::1]:8443'],
+			'issuer' => ['A@https://issuer.example/realms/X', 'cloud.example'],
+			'multibyte index boundary' => [str_repeat('é', 126) . 'Dé', 'cloud.example'],
 		];
 	}
 
-	/**
-	 * @dataProvider existingCloudIds
-	 */
-	public function testCreateFederatedContactRejectsExactDuplicate(string $cloudId): void {
-		$this->manager
-			->expects($this->once())
-			->method('search')
+	/** @dataProvider existingCloudIds */
+	public function testCreateFederatedContactRejectsExactDuplicate(string $user, string $provider): void {
+		$this->ocmReader = true;
+		$cloudId = $user . '@' . $provider;
+		$this->manager->expects($this->once())->method('search')
 			->with(mb_strcut($cloudId, 0, 254), ['CLOUD'], [
 				'strict_search' => true,
 				'escape_like_param' => false,
 				'enumeration' => false,
 				'fullmatch' => false,
+				'types' => true,
 			])
-			->willReturn([['CLOUD' => $cloudId]]);
+			->willReturn([['CLOUD' => [['value' => $cloudId, 'X-OCM' => '1']]]]);
 
-		$this->manager
-			->expects($this->never())
-			->method('getUserAddressBooks');
+		$this->manager->expects($this->never())->method('getUserAddressBooks');
 		$this->expectException(ContactAlreadyExistsException::class);
 
-		$this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
-	}
-
-	public static function existingProviders(): array {
-		return [
-			'mixed case' => ['Cloud.Example'],
-			'outer scheme' => ['https://Cloud.Example'],
-		];
+		$this->service->createContact($user, $provider, 'mahdi@example.org', 'Mahdi', 'mahdi');
 	}
 
 	/**
-	 * @dataProvider existingProviders
+	 * @testWith ["Cloud.Example"]
+	 *           ["https://Cloud.Example"]
 	 */
 	public function testDuplicateInAnotherBookWithMixedCaseHost(string $provider): void {
 		$this->manager->expects($this->exactly(2))->method('search')
@@ -831,24 +831,23 @@ class SocialApiServiceTest extends TestCase {
 					return [];
 				}
 				self::assertFalse($options['escape_like_param']);
-				self::assertSame('A\\_B@https://issuer/Realm@%', $pattern);
+				self::assertSame('A\\_B@%', $pattern);
 				return [
-					['addressbook-key' => 'personal', 'CLOUD' => ['a_B@https://issuer/Realm@cloud.example']],
+					['addressbook-key' => 'personal', 'CLOUD' => ['a_B@cloud.example/team@other.example']],
 					['addressbook-key' => 'work', 'CLOUD' => [
 						['value' => 'other@cloud.example'],
-						['value' => 'A_B@https://issuer/Realm@' . $provider, 'type' => 'HOME'],
+						['value' => 'A_B@' . $provider . '/team@other.example', 'type' => 'HOME'],
 					]],
 				];
 			});
 
+		$this->ocmReader = true;
 		$this->expectException(ContactAlreadyExistsException::class);
 
-		$this->service->createContact('A_B@https://issuer/Realm@cloud.example', 'a@example.org', 'A', 'mahdi');
+		$this->service->createContact('A_B', 'cloud.example/team@other.example', 'a@example.org', 'A', 'mahdi');
 	}
 
 	public function testCreateFederatedContactSkipsSystemAddressBook(): void {
-		$cloudId = 'mahdi@nextcloud2.docker';
-
 		$systemBook = $this->createMock(ICreateContactFromString::class);
 		$systemBook->method('isSystemAddressBook')->willReturn(true);
 		$systemBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
@@ -865,28 +864,30 @@ class SocialApiServiceTest extends TestCase {
 			->method('error')
 			->with($this->stringContains('No suitable address book found'), $this->anything());
 
-		$result = $this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
+		$result = $this->service->createContact('mahdi', 'nextcloud2.docker', 'mahdi@example.org', 'Mahdi', 'mahdi');
 		$this->assertNull($result);
 	}
 
 	public static function distinctCloudIds(): array {
-		$prefix = str_repeat('D', 254);
+		$prefix = str_repeat('é', 240);
 		return [
-			'prefix, case and port' => ['Bob@cloud.example', ['ABob@cloud.example', 'bob@cloud.example', 'Bob@cloud.example:8443']],
-			'literal wildcard characters' => ['A_%+é@cloud.example', ['Axx+é@cloud.example']],
-			'opaque issuer' => ['A@https://issuer/Realm@cloud.example', [
+			'prefix, case and port' => ['Bob', ['ABob@cloud.example', 'bob@cloud.example', 'Bob@cloud.example:8443']],
+			'literal wildcard characters' => ['A_%+é', ['Axx+é@cloud.example']],
+			'opaque issuer' => ['A@https://issuer/Realm', [
 				'A@issuer/Realm@cloud.example',
 				'A@https://issuer/realm@cloud.example',
 				'A@https://Issuer/Realm@cloud.example',
 			]],
-			'same index prefix' => [$prefix . 'A@cloud.example', [$prefix . 'B@cloud.example']],
+			'same index prefix' => [$prefix . 'A', [$prefix . 'B@cloud.example']],
 		];
 	}
 
 	/**
 	 * @dataProvider distinctCloudIds
 	 */
-	public function testCreateFederatedContactPersistsOnlyTheInvitedPair(string $cloudId, array $otherIds): void {
+	public function testCreateFederatedContactPersistsOnlyTheInvitedPair(string $user, array $otherIds): void {
+		$cloudId = $user . '@cloud.example';
+		$this->ocmReader = $this->ocmWrites = true;
 		$contactsBook = $this->createMock(ICreateContactFromString::class);
 		$contactsBook->method('getUri')->willReturn('contacts');
 		$contactsBook->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
@@ -899,11 +900,11 @@ class SocialApiServiceTest extends TestCase {
 
 		$this->manager->method('search')->willReturn([
 			['isLocalSystemBook' => true, 'CLOUD' => [$cloudId]],
-			['CLOUD' => $otherIds],
+			['CLOUD' => array_map(static fn (string $id): array => ['value' => $id, 'X-OCM' => '1'], $otherIds)],
 		]);
 		$this->manager->method('getUserAddressBooks')->willReturn([$contactsBook]);
 
-		$result = $this->service->createContact($cloudId, 'mahdi@example.org', 'Mahdi', 'mahdi');
+		$result = $this->service->createContact($user, 'cloud.example', 'mahdi@example.org', 'Mahdi', 'mahdi');
 
 		$this->assertNotNull($card);
 		$this->assertNotNull($result);
@@ -918,47 +919,30 @@ class SocialApiServiceTest extends TestCase {
 		$this->assertFalse(isset($card->EMAIL['X-OCM']));
 	}
 
-	public function testCreateContactWithProviderPathIsNotMarked(): void {
-		$cloudId = 'alice@source.example/team@other.example';
-		$book = $this->createMock(ICreateContactFromString::class);
-		$book->method('getUri')->willReturn('contacts');
-		$book->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
-		$card = null;
-		$book->expects($this->once())->method('createFromString')
-			->willReturnCallback(static function (string $uri, string $data) use (&$card): void {
-				$card = Reader::read($data);
-			});
-		$this->manager->method('search')->willReturn([]);
-		$this->manager->method('getUserAddressBooks')->willReturn([$book]);
+	/**
+	 * @testWith ["source.example/team@other.example"]
+	 *           ["http://source.example"]
+	 */
+	public function testLegacyProviderIsNotMarked(string $provider): void {
+		$this->ocmReader = $this->ocmWrites = true;
+		$contacts = [];
+		$this->storeContactsIn($contacts);
 
-		$result = $this->service->createContact($cloudId, 'alice@example.org', 'Alice', 'mahdi', false);
+		$result = $this->service->createContact('alice', $provider, 'alice@example.org', 'Alice', 'mahdi');
 
-		$this->assertNotNull($card);
 		$this->assertNotNull($result);
-		$this->assertSame([$cloudId], $result['CLOUD']);
-		$this->assertSame($cloudId, (string)$card->CLOUD);
-		$this->assertFalse(isset($card->CLOUD['X-OCM']));
+		$this->assertSame(['alice@' . $provider], $result['CLOUD']);
+		$this->assertSame([['CLOUD' => [['type' => '', 'value' => 'alice@' . $provider]]]], $contacts);
 	}
 
 	public function testRepeatedInviteCanRecreateDeletedContact(): void {
-		$cloudId = 'Bob@cloud.example';
-		$book = $this->createMock(ICreateContactFromString::class);
-		$book->method('getUri')->willReturn('contacts');
-		$book->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
 		$contacts = [];
-		$book->expects($this->exactly(2))->method('createFromString')
-			->willReturnCallback(static function (string $uri, string $data) use (&$contacts): void {
-				$card = Reader::read($data);
-				$contacts[] = ['URI' => $uri, 'CLOUD' => [(string)$card->CLOUD]];
-			});
-		$this->manager->method('getUserAddressBooks')->willReturn([$book]);
-		$this->manager->method('search')->willReturnCallback(static function () use (&$contacts): array {
-			return $contacts;
-		});
-		$create = fn () => $this->service->createContact($cloudId, 'bob@example.org', 'Bob', 'mahdi');
+		$this->storeContactsIn($contacts);
+		$create = fn () => $this->service->createContact('Bob', 'cloud.example', 'bob@example.org', 'Bob', 'mahdi');
 
 		$first = $create();
 		$this->assertNotNull($first);
+		$this->assertCount(1, $contacts);
 		try {
 			$create();
 			$this->fail('A repeated invite should find the existing card');
@@ -968,7 +952,125 @@ class SocialApiServiceTest extends TestCase {
 
 		$second = $create();
 		$this->assertNotNull($second);
+		$this->assertCount(1, $contacts);
 		$this->assertNotSame($first['UID'], $second['UID']);
+	}
+
+	/**
+	 * @param list<array> $contacts filled with every stored card, as a typed search returns it
+	 */
+	private function storeContactsIn(array &$contacts): void {
+		$book = $this->createMock(ICreateContactFromString::class);
+		$book->method('getUri')->willReturn('contacts');
+		$book->method('getPermissions')->willReturn(Constants::PERMISSION_CREATE);
+		$book->method('createFromString')
+			->willReturnCallback(static function (string $uri, string $data) use (&$contacts): void {
+				$cloud = Reader::read($data)->CLOUD;
+				$contacts[] = ['CLOUD' => [
+					['type' => '', 'value' => (string)$cloud] + (isset($cloud['X-OCM']) ? ['X-OCM' => (string)$cloud['X-OCM']] : []),
+				]];
+			});
+		$this->manager->method('getUserAddressBooks')->willReturn([$book]);
+		$this->manager->method('search')->willReturnCallback(static function (string $pattern, array $properties, array $options) use (&$contacts): array {
+			return ($options['types'] ?? false)
+				? $contacts
+				: array_map(static fn (array $contact): array => ['CLOUD' => array_column($contact['CLOUD'], 'value')], $contacts);
+		});
+	}
+
+	/**
+	 * @testWith [true]
+	 *           [false]
+	 */
+	public function testSameAddressWithDifferentTargetsIsStoredOncePerTarget(bool $authorityFirst): void {
+		$this->ocmReader = $this->ocmWrites = true;
+		$contacts = [];
+		$this->storeContactsIn($contacts);
+		$create = fn (bool $authorityOnly): ?array => $this->service->createContact(
+			$authorityOnly ? 'alice@source.example/team' : 'alice',
+			$authorityOnly ? 'other.example' : 'source.example/team@other.example',
+			'alice@example.org', 'Alice', 'mahdi',
+		);
+
+		$this->assertNotNull($create($authorityFirst));
+		$this->assertNotNull($create(!$authorityFirst));
+		foreach ([true, false] as $authorityOnly) {
+			try {
+				$create($authorityOnly);
+				$this->fail('A repeated invite should find the existing card');
+			} catch (ContactAlreadyExistsException) {
+			}
+		}
+
+		$marks = array_map(static fn (array $contact): ?string => $contact['CLOUD'][0]['X-OCM'] ?? null, $contacts);
+		$this->assertSame($authorityFirst ? ['1', null] : [null, '1'], $marks);
+	}
+
+	/**
+	 * @testWith [false, false]
+	 *           [false, true]
+	 *           [true, false]
+	 */
+	public function testOnlyLegacyCompatibleAddressesAreStoredWithoutReadiness(bool $reader, bool $writes): void {
+		$this->ocmReader = $reader;
+		$this->ocmWrites = $writes;
+		$contacts = [];
+		$this->storeContactsIn($contacts);
+
+		$compatible = $this->service->createContact('bob@idp.example', 'cloud.example:8443', 'bob@example.org', 'Bob', 'mahdi');
+		$incompatible = $this->service->createContact('bob@https://issuer/Realm', 'cloud.example', 'bob@example.org', 'Bob', 'mahdi');
+
+		$this->assertNotNull($compatible);
+		$this->assertNull($incompatible);
+		$this->assertSame([['CLOUD' => [['type' => '', 'value' => 'bob@idp.example@cloud.example:8443']]]], $contacts);
+	}
+
+	public static function invalidInvites(): array {
+		return [
+			'provider with userinfo' => ['bob', 'alice@cloud.example'],
+			'opaque user at subfolder' => ['a@issuer.example/realm', 'cloud.example/sub'],
+			'too long' => [str_repeat('a', 242), 'cloud.example'],
+			'bad host' => ['bob', 'cloud_1'],
+			'bad port' => ['bob', 'cloud.example:65536'],
+			'bad IPv6' => ['bob', '[cloud.example]'],
+			'control' => ['bob', "cloud.example/sub\n"],
+			'invalid UTF-8' => ["bob\xff", 'cloud.example'],
+		];
+	}
+
+	/** @dataProvider invalidInvites */
+	public function testRejectsUnrepresentableInvite(string $user, string $provider): void {
+		$this->ocmReader = $this->ocmWrites = true;
+		$contacts = [];
+		$this->storeContactsIn($contacts);
+
+		$result = $this->service->createContact($user, $provider, 'bob@example.org', 'Bob', 'mahdi');
+
+		$this->assertNull($result);
+		$this->assertSame([], $contacts);
+	}
+
+	/**
+	 * @testWith ["alice@source.example/team", "other.example"]
+	 *           ["alice", "source.example/team@other.example"]
+	 */
+	public function testUnknownMarkerCannotProveDuplicate(string $user, string $provider): void {
+		$this->manager->method('search')->willReturn([['CLOUD' => ['alice@source.example/team@other.example']]]);
+		$this->manager->expects($this->never())->method('getUserAddressBooks');
+
+		$this->assertNull($this->service->createContact($user, $provider, 'alice@example.org', 'Alice', 'mahdi'));
+	}
+
+	/**
+	 * @testWith ["bob@http://cloud.example", ""]
+	 *           ["bob@https://cloud.example", "1"]
+	 */
+	public function testHttpAndInvalidMarkedAddressDoNotMatchHttps(string $address, string $marker): void {
+		$this->ocmReader = $this->ocmWrites = true;
+		$contacts = [['CLOUD' => [['value' => $address, 'X-OCM' => $marker]]]];
+		$this->storeContactsIn($contacts);
+
+		$this->assertNotNull($this->service->createContact('bob', 'cloud.example', 'bob@example.org', 'Bob', 'mahdi'));
 	}
 
 }
