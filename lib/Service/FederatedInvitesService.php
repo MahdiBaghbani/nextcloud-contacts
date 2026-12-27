@@ -107,15 +107,16 @@ class FederatedInvitesService {
 	}
 
 	/**
-	 * Returns the host of the URL, with the port when it is not 443. The case of the host is kept.
+	 * Returns the host of the URL, with the port when it is not the scheme's default. The case of the host is kept.
 	 */
 	public static function providerAuthority(string $url): string {
 		$parts = parse_url($url);
 		if (!is_array($parts) || !isset($parts['host']) || $parts['host'] === '') {
 			return '';
 		}
-		$port = $parts['port'] ?? 443;
-		return $parts['host'] . ($port === 443 ? '' : ':' . $port);
+		$defaultPort = strtolower($parts['scheme'] ?? 'https') === 'http' ? 80 : 443;
+		$port = $parts['port'] ?? $defaultPort;
+		return $parts['host'] . ($port === $defaultPort ? '' : ':' . $port);
 	}
 
 	/**
