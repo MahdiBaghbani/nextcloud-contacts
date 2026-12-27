@@ -926,12 +926,12 @@ class FederatedInvitesController extends Controller {
 				return null;
 			}
 			$dialogParts = parse_url($dialogUrl);
-			if (!is_array($dialogParts) || !isset($dialogParts['host'])) {
+			if (!is_array($dialogParts) || !isset($dialogParts['scheme'], $dialogParts['host'])) {
 				return null;
 			}
 
-			$basePort = $baseParts['port'] ?? null;
-			$dialogPort = $dialogParts['port'] ?? null;
+			$basePort = $baseParts['port'] ?? ($baseParts['scheme'] === 'http' ? 80 : 443);
+			$dialogPort = $dialogParts['port'] ?? ($dialogParts['scheme'] === 'http' ? 80 : 443);
 			if (strtolower($dialogParts['host']) !== strtolower($baseParts['host']) || $basePort !== $dialogPort) {
 				return null;
 			}

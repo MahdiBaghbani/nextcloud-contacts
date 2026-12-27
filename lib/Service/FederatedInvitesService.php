@@ -102,6 +102,9 @@ class FederatedInvitesService {
 		return self::providerAuthority($this->urlGenerator->getAbsoluteURL('/'));
 	}
 
+	/**
+	 * Returns the host of the URL, with the port when it is not 443. The case of the host is kept.
+	 */
 	public static function providerAuthority(string $url): string {
 		$parts = parse_url($url);
 		if (!is_array($parts) || !isset($parts['host']) || $parts['host'] === '') {
