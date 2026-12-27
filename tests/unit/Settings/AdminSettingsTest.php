@@ -16,7 +16,9 @@ use OCP\AppFramework\Http\TemplateResponse;
 use OCP\AppFramework\Services\IInitialState;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Contacts\IManager;
+use OCP\Federation\ICloudIdManager;
 use OCP\Http\Client\IClientService;
+use OCP\IAppConfig;
 use OCP\IConfig;
 use OCP\IURLGenerator;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -55,6 +57,8 @@ class AdminSettingsTest extends TestCase {
 			$this->createMock(ITimeFactory::class),
 			$this->createMock(ImageResizer::class),
 			$this->createMock(LoggerInterface::class),
+			$this->createMock(IAppConfig::class),
+			$this->createMock(ICloudIdManager::class),
 		);
 
 		$this->federatedInvitesService = $this->createMock(FederatedInvitesService::class);

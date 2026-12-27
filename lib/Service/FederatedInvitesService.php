@@ -13,7 +13,6 @@ use OCA\Contacts\ConfigLexicon;
 use OCA\Contacts\Db\FederatedInviteMapper;
 use OCA\Contacts\Exception\ContactAlreadyExistsException;
 use OCA\DAV\CardDAV\CardDavBackend;
-use OCA\FederatedFileSharing\AddressHandler;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\JSONResponse;
@@ -34,7 +33,6 @@ class FederatedInvitesService {
 	private const INVITE_EXPIRATION_PERIOD_SECONDS = 2592000;
 
 	public function __construct(
-		private AddressHandler $addressHandler,
 		private IAppConfig $appConfig,
 		private ITimeFactory $timeFactory,
 		private IURLGenerator $urlGenerator,
@@ -120,36 +118,17 @@ class FederatedInvitesService {
 	}
 
 	/**
-	 * Creates a new contact and adds it to the address book of the user with the specified userId or,
-	 * if null, the current logged-in user.
-	 *
-	 * @param string cloudId
-	 * @param string email
-	 * @param string name
-	 * @param ?string userId id of the user for which to create the new contact.
-	 * If null, this is the current logged-in user.
-	 * @param string $provider the remote provider as received, with optional scheme and path
-	 *
-	 * @return string the ref of the new contact in the form
-	 *                'contactURI~addressBookUri'
+	 * @return string|null contactURI~addressBookUri
 	 * @throws ContactAlreadyExistsException
 	 */
-	public function createNewContact(string $cloudId, string $email, string $name, ?string $userId, string $provider): ?string {
+	public function createNewContact(string $remoteUser, string $provider, string $email, string $name, ?string $userId): ?string {
 		$localUserId = $userId ? $userId : $this->userSession->getUser()->getUID();
-		// A provider path may contain "@", so this cannot be derived from the joined cloud id.
-		$authorityOnly = preg_match('~^(?:https?://)?[^/?#@\s]+/?$~iD', $provider) === 1;
-		$newContact = $this->socialApiService->createContact(
-			$cloudId,
-			$email,
-			$name,
-			$localUserId,
-			$authorityOnly,
-		);
+		$newContact = $this->socialApiService->createContact($remoteUser, $provider, $email, $name, $localUserId);
 		if (!isset($newContact)) {
 			$this->logger->error('Error creating contact for user {userId} with cloud id {cloudId}.', [
 				'app' => Application::APP_ID,
 				'userId' => $localUserId,
-				'cloudId' => $cloudId,
+				'cloudId' => $remoteUser . '@' . $provider,
 			]);
 			return null;
 		}
@@ -176,7 +155,8 @@ class FederatedInvitesService {
 			return $response;
 		}
 
-		if (trim($recipientProvider) === '' || trim($userID) === '' || trim($email) === '' || trim($name) === '') {
+		$provider = SocialApiService::contactProvider($recipientProvider);
+		if ($provider === null || trim($userID) === '' || trim($email) === '' || trim($name) === '') {
 			return new JSONResponse(['message' => 'Could not accept invite, user data is incomplete.', 'error' => true], Http::STATUS_BAD_REQUEST);
 		}
 
@@ -219,14 +199,14 @@ class FederatedInvitesService {
 		$response = ['userID' => $localUser->getUID(), 'email' => $sharedFromEmail, 'name' => $sharedFromDisplayName];
 		$status = Http::STATUS_OK;
 
-		$cloudId = $userID . '@' . $this->addressHandler->removeProtocolFromUrl($recipientProvider);
+		$cloudId = $userID . '@' . $provider;
 		try {
 			$contactRef = $this->createNewContact(
-				$cloudId,
+				$userID,
+				$provider,
 				$email,
 				$name,
 				$localUser->getUID(),
-				$recipientProvider,
 			);
 			if ($contactRef === null) {
 				$this->logger->error('Could not create sender-side contact after invite acceptance.', [

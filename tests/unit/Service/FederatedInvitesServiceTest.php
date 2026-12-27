@@ -16,7 +16,6 @@ use OCA\Contacts\Exception\ContactAlreadyExistsException;
 use OCA\Contacts\Service\FederatedInvitesService;
 use OCA\Contacts\Service\SocialApiService;
 use OCA\DAV\CardDAV\CardDavBackend;
-use OCA\FederatedFileSharing\AddressHandler;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Utility\ITimeFactory;
@@ -33,7 +32,6 @@ use Test\TestCase;
 
 class FederatedInvitesServiceTest extends TestCase {
 
-	private AddressHandler&MockObject $addressHandler;
 	private IAppConfig&MockObject $appConfig;
 	private ITimeFactory&MockObject $timeFactory;
 	private IURLGenerator&MockObject $urlGenerator;
@@ -49,7 +47,6 @@ class FederatedInvitesServiceTest extends TestCase {
 	protected function setUp(): void {
 		parent::setUp();
 
-		$this->addressHandler = $this->createMock(AddressHandler::class);
 		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->timeFactory = $this->createMock(ITimeFactory::class);
 		$this->urlGenerator = $this->createMock(IURLGenerator::class);
@@ -61,7 +58,6 @@ class FederatedInvitesServiceTest extends TestCase {
 		$this->eventDispatcher = $this->createMock(IEventDispatcher::class);
 
 		$this->federatedInvitesService = new FederatedInvitesService(
-			$this->addressHandler,
 			$this->appConfig,
 			$this->timeFactory,
 			$this->urlGenerator,
@@ -141,18 +137,18 @@ class FederatedInvitesServiceTest extends TestCase {
 	public function testCreateNewContactUsesReturnedAddressBookUriInContactRef(): void {
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('remote@example.org', 'remote@example.org', 'Remote User', 'sender')
+			->with('remote', 'example.org', 'remote@example.org', 'Remote User', 'sender')
 			->willReturn([
 				'UID' => 'new-contact-uid',
 				'ADDRESSBOOK_URI' => 'work',
 			]);
 
 		$result = $this->federatedInvitesService->createNewContact(
-			'remote@example.org',
+			'remote',
+			'example.org',
 			'remote@example.org',
 			'Remote User',
 			'sender',
-			'https://example.org',
 		);
 
 		$this->assertSame('new-contact-uid~work', $result);
@@ -161,17 +157,17 @@ class FederatedInvitesServiceTest extends TestCase {
 	public function testCreateNewContactFallsBackToPersonalAddressBookUri(): void {
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('remote@example.org', 'remote@example.org', 'Remote User', 'sender')
+			->with('remote', 'example.org', 'remote@example.org', 'Remote User', 'sender')
 			->willReturn([
 				'UID' => 'new-contact-uid',
 			]);
 
 		$result = $this->federatedInvitesService->createNewContact(
-			'remote@example.org',
+			'remote',
+			'example.org',
 			'remote@example.org',
 			'Remote User',
 			'sender',
-			'https://example.org',
 		);
 
 		$this->assertSame(
@@ -261,14 +257,18 @@ class FederatedInvitesServiceTest extends TestCase {
 		$this->assertSame('Invite already accepted', $response->getData()['message']);
 	}
 
-	public function testInviteAcceptedRejectsMissingRecipientEmail(): void {
+	/**
+	 * @testWith ["https://nextcloud2.docker", ""]
+	 *           ["https://http://source.example", "michiel@example.test"]
+	 */
+	public function testInviteAcceptedRejectsInvalidRecipientData(string $provider, string $email): void {
 		$this->federatedInviteMapper->expects(self::never())->method('findByToken');
 
 		$response = $this->federatedInvitesService->inviteAccepted(
-			'https://nextcloud2.docker',
+			$provider,
 			'token-123',
 			'michiel',
-			'',
+			$email,
 			'Michiel',
 		);
 
@@ -333,13 +333,9 @@ class FederatedInvitesServiceTest extends TestCase {
 					&& $updated->getRecipientEmail() === 'michiel@example.test';
 			}))
 			->willReturnCallback(static fn (FederatedInvite $updated): FederatedInvite => $updated);
-		$this->addressHandler->expects(self::once())
-			->method('removeProtocolFromUrl')
-			->with('https://nextcloud2.docker')
-			->willReturn('nextcloud2.docker');
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('michiel@https://issuer/Realm@nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
+			->with('michiel@https://issuer/Realm', 'nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
 			->willReturn([
 				'UID' => 'created-uid',
 				'ADDRESSBOOK_URI' => 'work',
@@ -369,29 +365,30 @@ class FederatedInvitesServiceTest extends TestCase {
 
 	public static function recipientProviders(): array {
 		return [
-			'host' => ['source.example', 'source.example', true],
-			'scheme, port and root slash' => ['https://source.example:8443/', 'source.example:8443/', true],
-			'IPv6 with port' => ['https://[2001:db8::1]:8443', '[2001:db8::1]:8443', true],
-			'subfolder' => ['https://source.example/folder', 'source.example/folder', false],
-			'subfolder with at sign' => ['https://source.example/team@other.example', 'source.example/team@other.example', false],
-			'subfolder without scheme' => ['source.example/team@other.example', 'source.example/team@other.example', false],
+			'host' => ['source.example', 'source.example'],
+			'scheme, port and root slash' => ['https://source.example:8443/', 'source.example:8443'],
+			'HTTP stays explicit' => ['HTTP://source.example/', 'http://source.example'],
+			'uppercase scheme' => ['HTTPS://source.example', 'source.example'],
+			'IPv6 with port' => ['https://[2001:db8::1]:8443', '[2001:db8::1]:8443'],
+			'subfolder' => ['https://source.example/folder', 'source.example/folder'],
+			'subfolder with at sign' => ['https://source.example/team@other.example', 'source.example/team@other.example'],
+			'subfolder without scheme' => ['source.example/team@other.example', 'source.example/team@other.example'],
 		];
 	}
 
 	/**
 	 * @dataProvider recipientProviders
 	 */
-	public function testInviteAcceptedMarksOnlyAuthorityProviders(string $provider, string $address, bool $authorityOnly): void {
+	public function testInviteAcceptedPassesContactProvider(string $provider, string $address): void {
 		$invitation = $this->buildInvitation();
 		$invitation->setId(7);
 		$this->federatedInviteMapper->method('findByToken')->willReturn($invitation);
 		$this->federatedInviteMapper->method('update')->willReturnArgument(0);
 		$this->timeFactory->method('getTime')->willReturn(1_800_000_000);
 		$this->userManager->method('get')->willReturn($this->buildUser());
-		$this->addressHandler->method('removeProtocolFromUrl')->with($provider)->willReturn($address);
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('alice@' . $address, 'alice@example.test', 'Alice', 'sender', $authorityOnly)
+			->with('alice', $address, 'alice@example.test', 'Alice', 'sender')
 			->willReturn(['UID' => 'created-uid', 'ADDRESSBOOK_URI' => 'work']);
 
 		$response = $this->federatedInvitesService->inviteAccepted($provider, 'token-123', 'alice', 'alice@example.test', 'Alice');
@@ -412,13 +409,9 @@ class FederatedInvitesServiceTest extends TestCase {
 			->method('get')
 			->with('sender')
 			->willReturn($this->buildUser());
-		$this->addressHandler->expects(self::once())
-			->method('removeProtocolFromUrl')
-			->with('https://nextcloud2.docker')
-			->willReturn('nextcloud2.docker');
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
-			->with('michiel@nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
+			->with('michiel', 'nextcloud2.docker', 'michiel@example.test', 'Michiel', 'sender')
 			->willReturn(null);
 		$this->federatedInviteMapper->expects(self::never())->method('update');
 
@@ -450,10 +443,6 @@ class FederatedInvitesServiceTest extends TestCase {
 		$this->federatedInviteMapper->expects(self::once())
 			->method('update')
 			->willReturnCallback(static fn (FederatedInvite $updated): FederatedInvite => $updated);
-		$this->addressHandler->expects(self::once())
-			->method('removeProtocolFromUrl')
-			->with('https://nextcloud2.docker')
-			->willReturn('nextcloud2.docker');
 		$this->socialApiService->expects(self::once())
 			->method('createContact')
 			->willThrowException(new ContactAlreadyExistsException('exists'));

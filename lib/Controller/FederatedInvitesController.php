@@ -17,8 +17,8 @@ use OCA\Contacts\Db\FederatedInvite;
 use OCA\Contacts\Db\FederatedInviteMapper;
 use OCA\Contacts\Exception\ContactAlreadyExistsException;
 use OCA\Contacts\Service\FederatedInvitesService;
+use OCA\Contacts\Service\SocialApiService;
 use OCA\Contacts\WayfProvider;
-use OCA\FederatedFileSharing\AddressHandler;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
@@ -60,7 +60,6 @@ use Throwable;
 class FederatedInvitesController extends Controller {
 	public function __construct(
 		IRequest $request,
-		private AddressHandler $addressHandler,
 		private Defaults $defaults,
 		private FederatedInviteMapper $federatedInviteMapper,
 		private FederatedInvitesService $federatedInvitesService,
@@ -294,8 +293,10 @@ class FederatedInvitesController extends Controller {
 		if ($localUser === null) {
 			return new JSONResponse(['message' => $this->il10->t('Could not accept invite because no authenticated user was found.')], Http::STATUS_UNAUTHORIZED);
 		}
+		$isValidProvider = SocialApiService::contactProvider(trim($provider, ' ')) !== null;
 		$provider = $this->normalizeProviderBase($provider);
-		if ($provider === null) {
+		$contactProvider = SocialApiService::contactProvider($provider ?? '');
+		if (!$isValidProvider || $provider === null || $contactProvider === null) {
 			return new JSONResponse(['message' => $this->il10->t('The invite provider is invalid or not allowed.')], Http::STATUS_BAD_REQUEST);
 		}
 		$recipientProviderFqdn = $this->federatedInvitesService->getProviderFQDN();
@@ -361,18 +362,18 @@ class FederatedInvitesController extends Controller {
 					return new JSONResponse(['message' => $this->il10->t('Could not accept invite because the remote provider returned an invalid response.')], Http::STATUS_BAD_GATEWAY);
 				}
 
-				$cloudId = $data['userID'] . '@' . $this->addressHandler->removeProtocolFromUrl($provider);
+				$cloudId = $data['userID'] . '@' . $contactProvider;
 				$this->eventDispatcher->dispatchTyped(Operation::FederatedInviteAccepted->event(
 					'User %s accepted a federated contact invite from %s on provider %s',
 					['userId' => $localUser->getUID(), 'remoteCloudId' => $cloudId, 'remoteProvider' => $provider],
 				));
 
 				$contactRef = $this->federatedInvitesService->createNewContact(
-					$cloudId,
+					$data['userID'],
+					$contactProvider,
 					$data['email'],
 					$data['name'],
 					null,
-					$provider,
 				);
 				if (!isset($contactRef)) {
 					$this->logger->error('Remote invite acceptance succeeded but local contact creation failed', [
