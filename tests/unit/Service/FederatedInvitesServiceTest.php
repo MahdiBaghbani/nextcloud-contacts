@@ -117,6 +117,8 @@ class FederatedInvitesServiceTest extends TestCase {
 			'default port written out' => ['https://cloud.example:443/', 'cloud.example'],
 			'other port' => ['https://cloud.example:8443/', 'cloud.example:8443'],
 			'IPv6 with other port' => ['https://[2001:db8::1]:8443/', '[2001:db8::1]:8443'],
+			'HTTP default port written out' => ['http://cloud.example:80/', 'cloud.example'],
+			'IPv6 with HTTP on port 443' => ['http://[2001:db8::1]:443/', '[2001:db8::1]:443'],
 		];
 	}
 
